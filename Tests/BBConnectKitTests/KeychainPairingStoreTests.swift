@@ -1,0 +1,221 @@
+import Foundation
+import Security
+import Testing
+@testable import BBConnectKit
+
+/// Whether this test process may use the Keychain. A test bundle run on its
+/// own in the iOS simulator has no application identifier, and every call
+/// answers `errSecMissingEntitlement`; there the real-Keychain tests are left
+/// to bb shell's hosted tests (`BBShellTests/HostedKeychainTests`), which run
+/// the same contract inside the app, with its access group.
+enum KeychainAvailability {
+    static let usable: Bool = {
+        let probe: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: "com.gpambrozio.bbconnectkit.probe.\(UUID().uuidString)",
+            kSecAttrAccount as String: "probe",
+        ]
+        return SecItemCopyMatching(probe as CFDictionary, nil) != errSecMissingEntitlement
+    }()
+}
+
+/// The store contract, run against the fake and against the real Keychain.
+/// Each Keychain test uses its own service name, never an app's, and deletes
+/// its items before it returns. The access-group path needs the
+/// `keychain-access-groups` entitlement, so it is tested in the app's own
+/// (hosted) tests, not here.
+@Suite(.serialized)
+struct KeychainPairingStoreTests {
+    static func pairing(_ handle: String) throws -> Pairing {
+        try Pairing(
+            serverURL: try #require(URL(string: "https://\(handle).getbb.app")),
+            handle: handle,
+            machineId: "m-\(handle)",
+            credential: "cred-test-\(handle)"
+        )
+    }
+
+    static func testService() -> String {
+        "com.gpambrozio.bbconnectkit.test.\(UUID().uuidString)"
+    }
+
+    /// Empty; save two; replace one; delete one; delete again.
+    static func exerciseContract(_ store: any PairingStore) throws {
+        #expect(try store.loadAll() == StoredPairings())
+        let mini = try pairing("mini")
+        let studio = try pairing("studio")
+        try store.save(studio)
+        try store.save(mini)
+        #expect(try store.loadAll().pairings == [mini, studio])
+        #expect(try store.load(handle: "studio") == studio)
+
+        let newMini = try Pairing(
+            serverURL: mini.serverURL, handle: "mini", machineId: "m-mini-2", credential: "cred-test-mini-2"
+        )
+        try store.save(newMini)
+        #expect(try store.loadAll().pairings == [newMini, studio])
+
+        try store.delete(handle: "mini")
+        #expect(try store.loadAll().pairings == [studio])
+        #expect(try store.load(handle: "mini") == nil)
+        // Forgetting what is already gone is not an error.
+        try store.delete(handle: "mini")
+        try store.delete(handle: "studio")
+        #expect(try store.loadAll() == StoredPairings())
+    }
+
+    /// Deletes every item of `service`, whatever its account.
+    private static func clean(_ service: String) {
+        SecItemDelete([
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: service,
+        ] as CFDictionary)
+    }
+
+    @Test("the fake keeps the store contract")
+    func fakeKeepsContract() throws {
+        try Self.exerciseContract(FakePairingStore())
+    }
+
+    @Test("the Keychain store keeps the store contract", .enabled(if: KeychainAvailability.usable))
+    func keychainKeepsContract() throws {
+        let service = Self.testService()
+        defer { Self.clean(service) }
+        try Self.exerciseContract(KeychainPairingStore(service: service))
+    }
+
+    @Test("each pairing is one generic password whose account is its handle", .enabled(if: KeychainAvailability.usable))
+    func keychainItemAttributes() throws {
+        let service = Self.testService()
+        let store = KeychainPairingStore(service: service)
+        defer { Self.clean(service) }
+        try store.save(Self.pairing("mini"))
+        try store.save(Self.pairing("studio"))
+        let query: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: service,
+            kSecMatchLimit as String: kSecMatchLimitAll,
+            kSecReturnAttributes as String: true,
+        ]
+        var result: CFTypeRef?
+        #expect(SecItemCopyMatching(query as CFDictionary, &result) == errSecSuccess)
+        let items = try #require(result as? [[String: Any]])
+        #expect(Set(items.compactMap { $0[kSecAttrAccount as String] as? String }) == ["mini", "studio"])
+    }
+
+    /// Puts `data` in an item directly, as something other than the store
+    /// might have.
+    private static func plant(_ data: String, service: String, account: String) throws {
+        let add: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: service,
+            kSecAttrAccount as String: account,
+            kSecValueData as String: Data(data.utf8),
+        ]
+        try #require(SecItemAdd(add as CFDictionary, nil) == errSecSuccess)
+    }
+
+    @Test("an item that does not decode is named by its handle and does not hide the others", .enabled(if: KeychainAvailability.usable))
+    func keychainUnreadableItem() throws {
+        let service = Self.testService()
+        let store = KeychainPairingStore(service: service)
+        defer { Self.clean(service) }
+        try store.save(Self.pairing("studio"))
+        try Self.plant(#"{"credential":"cred-test-garbled""#, service: service, account: "mini")
+        let stored = try store.loadAll()
+        #expect(stored.pairings == [try Self.pairing("studio")])
+        #expect(stored.unreadableHandles == ["mini"])
+        // Forgetting it removes it.
+        try store.delete(handle: "mini")
+        #expect(try store.loadAll().unreadableHandles.isEmpty)
+    }
+
+    @Test("an item written from outside is read like one the store wrote", .enabled(if: KeychainAvailability.usable))
+    func keychainPlantedGoodItem() throws {
+        let service = Self.testService()
+        let store = KeychainPairingStore(service: service)
+        defer { Self.clean(service) }
+        try Self.plant(
+            #"{"serverURL":"https://mini.getbb.app","handle":"mini","machineId":"m-mini","credential":"cred-test-mini"}"#,
+            service: service, account: "mini"
+        )
+        #expect(try store.loadAll().pairings == [try Self.pairing("mini")])
+    }
+
+    @Test("an item naming a server outside getbb.app is unreadable, not trusted", .enabled(if: KeychainAvailability.usable))
+    func keychainPlantedForeignServer() throws {
+        let service = Self.testService()
+        let store = KeychainPairingStore(service: service)
+        defer { Self.clean(service) }
+        try Self.plant(
+            #"{"serverURL":"https://evil.example","handle":"mini","machineId":"m-mini","credential":"cred-test-mini"}"#,
+            service: service, account: "mini"
+        )
+        #expect(try store.loadAll() == StoredPairings(unreadableHandles: ["mini"]))
+    }
+
+    @Test("an item stored under another handle's account is unreadable, not trusted", .enabled(if: KeychainAvailability.usable))
+    func keychainPlantedMismatchedAccount() throws {
+        let service = Self.testService()
+        let store = KeychainPairingStore(service: service)
+        defer { Self.clean(service) }
+        try Self.plant(
+            #"{"serverURL":"https://mini.getbb.app","handle":"mini","machineId":"m-mini","credential":"cred-test-mini"}"#,
+            service: service, account: "studio"
+        )
+        #expect(try store.loadAll() == StoredPairings(unreadableHandles: ["studio"]))
+    }
+
+    @Test("saving over an item already there leaves only the new pairing", .enabled(if: KeychainAvailability.usable))
+    func keychainSaveReplacesExistingItem() throws {
+        let service = Self.testService()
+        let store = KeychainPairingStore(service: service)
+        defer { Self.clean(service) }
+        try Self.plant("not a pairing", service: service, account: "studio")
+        let pairing = try Self.pairing("studio")
+        try store.save(pairing)
+        #expect(try store.loadAll() == StoredPairings(pairings: [pairing]))
+    }
+
+    @Test("a single-account item moves to its handle, and the old item is gone", .enabled(if: KeychainAvailability.usable))
+    func migratesSingleAccountItem() throws {
+        let legacyService = Self.testService()
+        let service = Self.testService()
+        let store = KeychainPairingStore(service: service)
+        defer {
+            Self.clean(legacyService)
+            Self.clean(service)
+        }
+        try Self.plant(
+            #"{"serverURL":"https://mini.getbb.app","handle":"mini","machineId":"m-mini","credential":"cred-test-mini"}"#,
+            service: legacyService, account: "pairing"
+        )
+        #expect(try store.migrateSingleAccountItem(service: legacyService) == Self.pairing("mini"))
+        #expect(try store.loadAll().pairings == [try Self.pairing("mini")])
+        #expect(try KeychainPairingStore(service: legacyService).loadAll() == StoredPairings())
+        // Nothing left to move.
+        #expect(try store.migrateSingleAccountItem(service: legacyService) == nil)
+    }
+
+    @Test("an unreadable single-account item is dropped, not moved", .enabled(if: KeychainAvailability.usable))
+    func migrationDropsUnreadableItem() throws {
+        let legacyService = Self.testService()
+        let service = Self.testService()
+        let store = KeychainPairingStore(service: service)
+        defer {
+            Self.clean(legacyService)
+            Self.clean(service)
+        }
+        try Self.plant("garbled", service: legacyService, account: "pairing")
+        #expect(try store.migrateSingleAccountItem(service: legacyService) == nil)
+        #expect(try store.loadAll() == StoredPairings())
+        #expect(try KeychainPairingStore(service: legacyService).loadAll() == StoredPairings())
+    }
+
+    @Test("a Keychain failure names its status, and nothing else")
+    func statusMessage() {
+        let message = KeychainPairingStoreError.status(errSecAuthFailed, operation: .save).message
+        #expect(message.hasPrefix("Could not save a bb Connect pairing in the Keychain: "))
+        #expect(message.hasSuffix("(OSStatus -25293)"))
+    }
+}

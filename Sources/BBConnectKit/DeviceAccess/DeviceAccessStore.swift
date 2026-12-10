@@ -1,4 +1,5 @@
 import Foundation
+import Security
 
 /// What a store holds: every device sign-in it could read, sorted by origin,
 /// and the account of every item it could not. An unreadable item never
@@ -31,14 +32,17 @@ public protocol DeviceAccessStore: Sendable {
 /// name the `OSStatus` and never an item's data, which holds the key and the
 /// token.
 public enum KeychainDeviceAccessStoreError: MessageError, Equatable, Sendable {
-    case keychain(String)
+    case status(OSStatus, operation: KeychainPairingStoreError.Operation)
     /// The sign-in could not be encoded to be stored.
     case unencodable
 
     public var message: String {
         switch self {
-        case .keychain(let message): message
-        case .unencodable: "Could not prepare a device sign-in for the Keychain."
+        case .status(let status, let operation):
+            let text = SecCopyErrorMessageString(status, nil) as String? ?? "unknown error"
+            return "Could not \(operation.rawValue) a device sign-in in the Keychain: \(text) (OSStatus \(status))"
+        case .unencodable:
+            return "Could not prepare a device sign-in for the Keychain."
         }
     }
 }
@@ -116,7 +120,7 @@ public struct KeychainDeviceAccessStore: DeviceAccessStore {
         do {
             return try call()
         } catch {
-            throw .keychain(error.message(what: "a device sign-in"))
+            throw .status(error.status, operation: KeychainPairingStoreError.Operation(error.operation))
         }
     }
 }

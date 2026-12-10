@@ -108,10 +108,4 @@ struct KeychainStatus: Error, Equatable, Sendable {
 
     let status: OSStatus
     let operation: Operation
-
-    /// "Could not <read|save|remove> <what> in the Keychain: <system text> (OSStatus n)".
-    func message(what: String) -> String {
-        let text = SecCopyErrorMessageString(status, nil) as String? ?? "unknown error"
-        return "Could not \(operation.rawValue) \(what) in the Keychain: \(text) (OSStatus \(status))"
-    }
 }

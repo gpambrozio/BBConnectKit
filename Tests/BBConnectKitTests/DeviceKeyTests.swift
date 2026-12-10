@@ -42,6 +42,21 @@ struct DeviceKeyTests {
         #expect(throws: DeviceKeyError.self) { try DeviceKeys.restore(StoredDeviceKey(kind: .secureEnclave, data: Data(repeating: 7, count: 40))) }
     }
 
+    @Test("a key prints only its thumbprint")
+    func keysAreRedacted() throws {
+        var keys: [any DeviceSigningKey] = [SoftwareDeviceKey()]
+        if SecureEnclave.isAvailable { keys.append(try SecureEnclaveDeviceKey()) }
+        for key in keys {
+            var dumped = ""
+            dump(key, to: &dumped)
+            for text in [String(describing: key), String(reflecting: key), dumped] {
+                #expect(text.contains(DPoP.thumbprint(key.publicKey)))
+                #expect(!text.contains(key.stored.data.base64EncodedString()))
+                #expect(!text.contains("bytes"))
+            }
+        }
+    }
+
     @Test("a stored key prints redacted")
     func storedKeyIsRedacted() {
         let stored = SoftwareDeviceKey().stored

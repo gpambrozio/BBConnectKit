@@ -22,6 +22,11 @@ public actor DeviceAccessClient {
     /// bb has said this sign-in is gone (`unauthenticated`), or `signOut`
     /// signed it out. Every later call throws `.signedOut` without a request.
     public private(set) var isSignedOut = false
+    /// Why the last renewal wasn't kept in the store, until one is. The
+    /// renewal itself worked and the sign-in in memory is current, so
+    /// requests carry on; the app reports this (the stored token is older
+    /// but still renews, since bb renews from an older token).
+    public private(set) var storageProblem: String?
 
     private let key: any DeviceSigningKey
     private let store: (any DeviceAccessStore)?
@@ -65,7 +70,7 @@ public actor DeviceAccessClient {
         let url = try url(origin: origin, path: sessionPath)
         let (data, response) = try await send(request("GET", url), http: http, secrets: [])
         if response.statusCode == 404 { return .noDeviceSignIn }
-        try check(data, response)
+        try check(data, response, signedIn: false)
         return .session(try decodeSession(data))
     }
 
@@ -117,7 +122,7 @@ public actor DeviceAccessClient {
             guard response?.statusCode == 401, errorCode(data) == "invalid_dpop_proof" else { break }
         }
         guard let response else { throw .unreachable("no answer") }
-        try check(data, response)
+        try check(data, response, signedIn: false)
 
         guard let answer = try? JSONDecoder().decode(RedeemAnswer.self, from: data) else {
             throw .unreadableAnswer("not {kind, credential, accessToken, accessTokenExpiresAt}")
@@ -163,7 +168,7 @@ public actor DeviceAccessClient {
         var check = request("GET", try url(origin: origin, path: sessionPath))
         check.setValue(cookie, forHTTPHeaderField: "Cookie")
         let (checkData, checkResponse) = try await send(check, http: http, secrets: [value])
-        try Self.check(checkData, checkResponse)
+        try Self.check(checkData, checkResponse, signedIn: false)
         let session = try decodeSession(checkData)
         guard session.authenticated, session.via == "credential", let credentialId = session.credentialId else {
             return .notSignedIn
@@ -173,7 +178,9 @@ public actor DeviceAccessClient {
         var signOut = request("POST", try url(origin: origin, path: signOutPath))
         signOut.setValue(cookie, forHTTPHeaderField: "Cookie")
         let (data, response) = try await send(signOut, http: http, secrets: [value])
-        try Self.check(data, response)
+        // Gone between the check and the sign-out: nothing left to sign out.
+        if response.statusCode == 401, errorCode(data) == "unauthenticated" { return .notSignedIn }
+        try Self.check(data, response, signedIn: false)
         return try decodeSignedOut(data) ? .signedOut : .notSignedOut
     }
 
@@ -252,7 +259,7 @@ public actor DeviceAccessClient {
             // A server that doesn't require sign-in takes a token it refuses
             // as an anonymous caller, and answers that nothing was signed
             // out. A renewal says for sure whether the sign-in is live.
-            try await renew()
+            try await renewForRequest()
             return try await signOutOnce() ? markSignedOut() : false
         } catch .signedOut {
             return markSignedOut()
@@ -278,23 +285,26 @@ public actor DeviceAccessClient {
     /// Any other answer is the caller's to read.
     private func signedSend(_ method: String, path: String) async throws(DeviceAccessError) -> (Data, HTTPURLResponse) {
         guard !isSignedOut else { throw .signedOut }
-        if access.isAccessTokenDue(now: now()) { try await renew() }
+        if access.isAccessTokenDue(now: now()) { try await renewForRequest() }
         let url = try Self.url(origin: access.origin, path: path)
         var renewed = false
         var freshProof = false
         while true {
+            let token = access.accessToken
             var request = Self.request(method, url)
-            request.setValue("DPoP \(access.accessToken)", forHTTPHeaderField: "Authorization")
+            request.setValue("DPoP \(token)", forHTTPHeaderField: "Authorization")
             request.setValue(
-                try Self.proof(key: key, method: method, url: url, accessToken: access.accessToken, now: now()),
+                try Self.proof(key: key, method: method, url: url, accessToken: token, now: now()),
                 forHTTPHeaderField: "DPoP"
             )
-            let (data, response) = try await Self.send(request, http: http, secrets: [access.accessToken])
+            let (data, response) = try await Self.send(request, http: http, secrets: [token])
             guard response.statusCode == 401 else { return (data, response) }
             switch Self.errorCode(data) {
             case "access_token_expired" where !renewed, "device_credential_required" where !renewed:
                 renewed = true
-                try await renew()
+                // Another caller renewed while this request was out: retry
+                // with that token rather than renewing again.
+                if access.accessToken == token { try await renewForRequest() }
             case "invalid_dpop_proof" where !freshProof:
                 freshProof = true
             case "unauthenticated":
@@ -303,6 +313,17 @@ public actor DeviceAccessClient {
             default:
                 return (data, response)
             }
+        }
+    }
+
+    /// A renewal on the way to a request. One the store didn't keep still
+    /// renewed the token in memory, so the request goes ahead
+    /// (`storageProblem` says what wasn't kept).
+    private func renewForRequest() async throws(DeviceAccessError) {
+        do {
+            try await renew()
+        } catch .storage {
+            return
         }
     }
 
@@ -321,6 +342,9 @@ public actor DeviceAccessClient {
                 guard response?.statusCode == 401, Self.errorCode(data) == "invalid_dpop_proof" else { break }
             }
             guard let response else { throw .unreachable("no answer") }
+            // Signed out while the renewal was out (`signOut`, or another
+            // call told so): never bring the sign-in back, nor store it.
+            guard !isSignedOut else { throw .signedOut }
             if response.statusCode == 401, Self.errorCode(data) == "unauthenticated" {
                 markSignedOut()
                 throw .signedOut
@@ -344,8 +368,11 @@ public actor DeviceAccessClient {
             if let store {
                 do {
                     try store.save(renewed)
+                    storageProblem = nil
                 } catch {
-                    throw .storage("The renewed sign-in for \(renewed.origin) was not kept: \(errorText(error))")
+                    let problem = "The renewed sign-in for \(renewed.origin) was not kept: \(errorText(error))"
+                    storageProblem = problem
+                    throw .storage(problem)
                 }
             }
             return .success(renewed)
@@ -403,19 +430,23 @@ public actor DeviceAccessClient {
         }
     }
 
-    /// Throws unless the answer is a 2xx.
-    static func check(_ data: Data, _ response: HTTPURLResponse) throws(DeviceAccessError) {
+    /// Throws unless the answer is a 2xx. `signedIn`: the request carried
+    /// this device's sign-in, so `unauthenticated` is about it.
+    static func check(_ data: Data, _ response: HTTPURLResponse, signedIn: Bool = true) throws(DeviceAccessError) {
         guard !(200..<300).contains(response.statusCode) else { return }
-        throw failure(status: response.statusCode, code: errorCode(data))
+        throw failure(status: response.statusCode, code: errorCode(data), signedIn: signedIn)
     }
 
     /// An unsuccessful answer as an error, after any retry: bb's error code
-    /// first, then the status.
-    static func failure(status: Int, code: String?) -> DeviceAccessError {
+    /// first, then the status. `unauthenticated` is `.signedOut` only for a
+    /// request that carried the device's sign-in; anywhere else it is about
+    /// something else (a cookie), and the device may well be signed in.
+    static func failure(status: Int, code: String?, signedIn: Bool = true) -> DeviceAccessError {
         switch code {
-        case "unauthenticated": return .signedOut
+        case "unauthenticated" where signedIn: return .signedOut
         case "credential_requires_https": return .requiresHTTPS
-        case "invalid_dpop_proof", "access_token_expired", "device_credential_required": return .keyRefused
+        // Still refused after a fresh proof: out of time, or not this key.
+        case "invalid_dpop_proof": return .keyRefused
         case "invalid_pairing_code": return .invalidCode
         case "pairing_rate_limited": return .rateLimited
         default: break

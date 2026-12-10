@@ -94,13 +94,15 @@ public struct DeviceAccess: Codable, Equatable, Sendable {
 
     /// `url`'s origin, `scheme://host[:port]`, lowercased, or nil unless it
     /// is http or https with a host. Spelled as bb shell's `Host.origin(of:)`.
+    /// An IPv6 literal keeps its brackets (`http://[::1]:38886`).
     public static func origin(of url: URL) -> String? {
         guard let scheme = url.scheme?.lowercased(), scheme == "http" || scheme == "https",
-              let host = url.host()?.lowercased(), !host.isEmpty
+              let host = URLComponents(url: url, resolvingAgainstBaseURL: false)?.percentEncodedHost?.lowercased(),
+              !host.isEmpty
         else { return nil }
         var components = URLComponents()
         components.scheme = scheme
-        components.host = host
+        components.percentEncodedHost = host
         components.port = url.port
         return components.string
     }
@@ -147,7 +149,7 @@ public struct DeviceAccess: Codable, Equatable, Sendable {
             guard kept.utf16.count + String(character).utf16.count <= room else { break }
             kept.append(character)
         }
-        let trimmed = kept.trimmingCharacters(in: .whitespaces)
+        let trimmed = kept.trimmingCharacters(in: .whitespacesAndNewlines)
         return trimmed.isEmpty ? appName : trimmed + labelSuffix
     }
 

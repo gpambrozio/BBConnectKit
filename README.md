@@ -37,7 +37,9 @@ bb 0.52.0's `/api/v1/access/*` routes as bb's own phone app uses them (get-bb/bb
 Retries, as bb's app: a token with under 60 s left is renewed first; `access_token_expired`
 renews and retries once; `invalid_dpop_proof` retries once with a fresh proof, then is
 `.keyRefused` (the clock); `unauthenticated` is `.signedOut` and the client makes no more
-requests. On a server that doesn't require sign-in a refused token reads as an anonymous caller,
+requests. A renewed token the store didn't keep doesn't stop the request it was for
+(`storageProblem` says so). `unauthenticated` is `.signedOut` only on a request that carried the
+device's sign-in. On a server that doesn't require sign-in a refused token reads as an anonymous caller,
 so the device-only routes answer `device_credential_required`: that renews (which is definitive)
 and retries once. Signing out an old in-page browser session first checks, with its cookie, that
 it isn't this device's own browser session, which would sign the device out.

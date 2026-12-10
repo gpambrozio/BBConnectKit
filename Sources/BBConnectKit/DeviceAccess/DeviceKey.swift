@@ -118,6 +118,22 @@ public struct SoftwareDeviceKey: DeviceSigningKey {
     public var stored: StoredDeviceKey { StoredDeviceKey(kind: .software, data: key.rawRepresentation) }
 }
 
+extension SecureEnclaveDeviceKey: CustomStringConvertible, CustomDebugStringConvertible, CustomReflectable {
+    public var description: String { "SecureEnclaveDeviceKey(thumbprint: \(DPoP.thumbprint(publicKey)))" }
+    public var debugDescription: String { description }
+    public var customMirror: Mirror {
+        Mirror(self, children: ["thumbprint": DPoP.thumbprint(publicKey)], displayStyle: .struct)
+    }
+}
+
+extension SoftwareDeviceKey: CustomStringConvertible, CustomDebugStringConvertible, CustomReflectable {
+    public var description: String { "SoftwareDeviceKey(thumbprint: \(DPoP.thumbprint(publicKey)))" }
+    public var debugDescription: String { description }
+    public var customMirror: Mirror {
+        Mirror(self, children: ["thumbprint": DPoP.thumbprint(publicKey)], displayStyle: .struct)
+    }
+}
+
 public enum DeviceKeys {
     /// A new key: in the Secure Enclave when this device has one, else in
     /// software. A device that has an enclave but fails to make a key there

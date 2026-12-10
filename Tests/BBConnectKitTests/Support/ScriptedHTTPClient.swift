@@ -13,8 +13,10 @@ actor ScriptedHTTPClient: HTTPClient {
 
     private var scripts: [String: [Answer]] = [:]
     private(set) var requests: [URLRequest] = []
-    /// How long each answer takes, so concurrent callers overlap.
+    /// How long each answer takes, so concurrent callers overlap; per path
+    /// when one is given.
     private var delay: Duration = .zero
+    private var delays: [String: Duration] = [:]
 
     func script(_ path: String, _ answers: Answer...) {
         scripts[path] = answers
@@ -24,16 +26,17 @@ actor ScriptedHTTPClient: HTTPClient {
         scripts[path] = [.json(status, body)]
     }
 
-    func setDelay(_ delay: Duration) {
-        self.delay = delay
+    func setDelay(_ delay: Duration, for path: String? = nil) {
+        if let path { delays[path] = delay } else { self.delay = delay }
     }
 
     var paths: [String] { requests.compactMap { $0.url?.path() } }
 
     func send(_ request: URLRequest) async throws -> (Data, HTTPURLResponse) {
         requests.append(request)
-        if delay > .zero { try await Task.sleep(for: delay) }
         let path = request.url?.path() ?? ""
+        let wait = delays[path] ?? delay
+        if wait > .zero { try await Task.sleep(for: wait) }
         var queue = scripts[path] ?? [.json(404, #"{"code":"not_found","message":"Not found"}"#)]
         let answer = queue.count > 1 ? queue.removeFirst() : queue[0]
         scripts[path] = queue

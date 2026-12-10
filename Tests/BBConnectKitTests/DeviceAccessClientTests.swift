@@ -401,13 +401,17 @@ struct DeviceAccessClientTests {
         #expect(await client.isSignedOut)
     }
 
-    @Test("an open server that renews but still won't take the token is the clock")
+    @Test("an open server that renews but still won't take the token is a refusal, not the clock")
     func mintDeviceRequiredTwice() async throws {
         let http = ScriptedHTTPClient()
         await http.answer("/api/v1/access/token", Self.renewed)
         await http.answer("/api/v1/access/device-browser-sessions", status: 401, bbError("device_credential_required"))
         let (client, _) = try Self.client(http)
-        #expect(await Self.result { () throws(DeviceAccessError) in try await client.mintBrowserSession() } == .failure(.keyRefused))
+        #expect(
+            await Self.result { () throws(DeviceAccessError) in try await client.mintBrowserSession() }
+                == .failure(.refused(status: 401, code: "device_credential_required"))
+        )
+        #expect(await !client.isSignedOut)
     }
 
     @Test("a redirect is a refusal, never followed")
@@ -584,7 +588,107 @@ struct DeviceAccessClientTests {
         #expect(await http.requests.isEmpty)
     }
 
-    // MARK: - Messages
+    // MARK: - Races, storage and scrubbing (review pass 1)
+
+    @Test("a renewal that comes back after a sign-out neither brings the sign-in back nor stores it")
+    func renewalAfterSignOut() async throws {
+        let http = ScriptedHTTPClient()
+        await http.answer("/api/v1/access/token", Self.renewed)
+        await http.setDelay(.milliseconds(300), for: "/api/v1/access/token")
+        await http.answer("/api/v1/access/sign-out", #"{"signedOut":true}"#)
+        let store = FakeDeviceAccessStore()
+        let (client, old) = try Self.client(http, store: store, renewedAt: F.now.addingTimeInterval(-86_400))
+        async let idle = Self.result { () throws(DeviceAccessError) in try await client.renewIfIdle() }
+        try await Task.sleep(for: .milliseconds(50))
+        #expect(try await client.signOut())
+        #expect(await idle == .failure(.signedOut))
+        #expect(store.saveCount == 0)
+        #expect(await client.access == old)
+    }
+
+    @Test("callers sharing a renewal that fails all get its failure, from one request")
+    func sharedRenewalFailure() async throws {
+        let http = ScriptedHTTPClient()
+        await http.answer("/api/v1/access/token", status: 401, bbError("unauthenticated"))
+        await http.setDelay(.milliseconds(100))
+        let (client, _) = try Self.client(http)
+        async let first = Self.result { () throws(DeviceAccessError) in try await client.renew() }
+        async let second = Self.result { () throws(DeviceAccessError) in try await client.renew() }
+        let (a, b) = await (first, second)
+        #expect(a == .failure(.signedOut))
+        #expect(b == .failure(.signedOut))
+        #expect(await http.requests.count == 1)
+    }
+
+    @Test("a renewal the Keychain didn't keep doesn't stop the request it was for")
+    func storageFailureDoesNotBlockTheMint() async throws {
+        let http = ScriptedHTTPClient()
+        await http.answer("/api/v1/access/token", Self.renewed)
+        await http.answer("/api/v1/access/device-browser-sessions", Self.browserSession)
+        let store = FakeDeviceAccessStore()
+        store.failSave("disk full")
+        let (client, _) = try Self.client(http, store: store, tokenExpiresAt: F.now.addingTimeInterval(30))
+        _ = try await client.mintBrowserSession()
+        #expect(await client.storageProblem?.contains("disk full") == true)
+        let mint = try #require(await http.requests.last)
+        #expect(mint.value(forHTTPHeaderField: "Authorization") == "DPoP \(Self.renewedToken)")
+        store.failSave(nil)
+        try await client.renew()
+        #expect(await client.storageProblem == nil)
+    }
+
+    @Test("unauthenticated about something other than the device is never read as the device signed out")
+    func unauthenticatedElsewhere() async throws {
+        let http = ScriptedHTTPClient()
+        await http.answer("/api/v1/access/session", status: 401, bbError("unauthenticated"))
+        #expect(
+            await Self.result { () throws(DeviceAccessError) in try await DeviceAccessClient.probe(origin: F.origin, http: http) }
+                == .failure(.refused(status: 401, code: "unauthenticated"))
+        )
+        let gone = ScriptedHTTPClient()
+        await gone.answer("/api/v1/access/session", Self.session(authenticated: true, via: "credential", credentialId: "acc_browser"))
+        await gone.answer("/api/v1/access/sign-out", status: 401, bbError("unauthenticated"))
+        #expect(try await Self.signOutOld(gone) == .notSignedIn)
+    }
+
+    @Test("transport failures are scrubbed of the token and of the cookie")
+    func transportFailuresAreScrubbed() async throws {
+        let http = ScriptedHTTPClient()
+        await http.script("/api/v1/access/token", .failure(CredentialEchoingError(credential: F.token)))
+        await http.script("/api/v1/access/device-browser-sessions", .failure(CredentialEchoingError(credential: F.token)))
+        let (client, _) = try Self.client(http)
+        for result in [
+            await Self.result { () throws(DeviceAccessError) in try await client.renew() },
+            await Self.result { () throws(DeviceAccessError) in try await client.mintBrowserSession() }.map { _ in try! F.access() },
+        ] {
+            guard case .failure(let error) = result, case .unreachable = error else { Issue.record("not unreachable"); continue }
+            #expect(!error.message.contains(F.token))
+        }
+        let cookie = ScriptedHTTPClient()
+        await cookie.script("/api/v1/access/session", .failure(CredentialEchoingError(credential: Self.oldCookie)))
+        let result = await Self.result { () throws(DeviceAccessError) in try await Self.signOutOld(cookie) }
+        guard case .failure(let error) = result, case .unreachable = error else { Issue.record("not unreachable"); return }
+        #expect(!error.message.contains(Self.oldCookie))
+    }
+
+    @Test("an IPv6 host signs in like any other")
+    func ipv6Origin() async throws {
+        let origin = "http://[::1]:38886"
+        #expect(DeviceAccess.origin(of: try #require(URL(string: "http://[::1]:38886/threads"))) == origin)
+        #expect(DeviceAccess.origin(of: try #require(URL(string: "http://[FE80::1]"))) == "http://[fe80::1]")
+        let http = ScriptedHTTPClient()
+        await http.answer("/health", Self.health)
+        await http.answer("/api/v1/access/pairings/redeem", Self.redeemed)
+        let access = try await DeviceAccessClient.redeem(
+            code: "ABCDE-FGHJK", origin: origin, label: "Duo · bb shell", http: http, makeKey: { SoftwareDeviceKey() }, now: { F.now }
+        )
+        #expect(access.origin == origin)
+        let request = try #require(await http.requests.last)
+        #expect(request.url?.absoluteString == "http://[::1]:38886/api/v1/access/pairings/redeem")
+        var verifier = BBProofVerifier()
+        #expect(throws: Never.self) { try verifier.verify(request, expectedJkt: nil, accessToken: nil, now: F.now).get() }
+    }
+
 
     @Test("no error message carries a token, a cookie or a code")
     func messagesCarryNoSecrets() {

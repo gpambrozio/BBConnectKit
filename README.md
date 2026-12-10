@@ -2,7 +2,8 @@
 
 bb Connect for Swift clients of bb: redeeming a machine code at getbb.app, minting the relay's
 desktop-session cookie, probing whether a paired server is live, and keeping pairings in the
-Keychain. iOS 17+ and macOS 14+, Foundation and Security only, no dependencies.
+Keychain. And bb 0.52.0's device sign-in for servers reached directly (DPoP-bound device
+credentials). iOS 17+ and macOS 14+, Foundation, Security and CryptoKit only, no dependencies.
 
 Taken out of bb-menubar (`BBIconPackage/Sources/BBIconCore/Connect`, `Server/HTTPClient.swift`,
 `ErrorText.swift`, and `failureText` from `Server/APIModels.swift`) at 6775bdf, same owner,
@@ -16,6 +17,30 @@ AGPL-3.0, so bb shell and bb-menubar share one copy. bb-menubar does not use it 
 | `ConnectHealth` | `probe` → `.live`, `.offline`, `.revoked`, `.unreachable`, `.unreadable` |
 | `PairingStore` / `KeychainPairingStore` | One item per handle (account = handle), optional access group; `migrateSingleAccountItem` moves an old single-account item |
 | `HTTPClient` / `URLSessionHTTPClient` | Ephemeral, cookie-less, never follows redirects |
+
+### Device sign-in (`Sources/BBConnectKit/DeviceAccess/`)
+
+bb 0.52.0's `/api/v1/access/*` routes as bb's own phone app uses them (get-bb/bb desktop-v0.52.0,
+`apps/server/src/routes/access.ts`, `apps/mobile/src/lib/device-auth/`). The design is
+`firstmate/data/bb-shell-device-sign-in-spec/report.md` and the owner's `decisions.md` beside it.
+
+| Type | What it does |
+| --- | --- |
+| `DeviceSigningKey`, `DeviceKeys` | P-256 key: `SecureEnclaveDeviceKey` where `SecureEnclave.isAvailable` (the iOS simulator and Apple-silicon Macs report one), else `SoftwareDeviceKey` |
+| `DPoP` | `proof` (ES256, `r ‖ s`), `htu` as bb normalizes it, `thumbprint` (RFC 7638), `accessTokenHash` (`ath`) |
+| `DeviceAccess` | One sign-in: origin, `serverId`, stored key, credential id, label, access token and expiries, `renewedAt`. Validated, redacted when printed. `label(deviceName:)` → `<name> · bb shell` |
+| `DeviceAccessStore` / `KeychainDeviceAccessStore` | One item per origin (account = `scheme://host[:port]`), `AfterFirstUnlockThisDeviceOnly`, optional access group |
+| `DeviceAccessClient` | `probe`, `redeem` and `signOutBrowserSession` (static); per sign-in: `renew` (single-flight, stores the result), `renewIfIdle` (at most daily), `mintBrowserSession`, `session`, `signOut` |
+| `DeviceBrowserSession` | The 1-hour `bb_session_<port>` cookie for a web view (`cookie(for:)`: HttpOnly, Secure only over https) |
+| `DeviceAccessError` | bb's error codes mapped as bb's app maps them; `isSignedOut`, `isTransient` |
+
+Retries, as bb's app: a token with under 60 s left is renewed first; `access_token_expired`
+renews and retries once; `invalid_dpop_proof` retries once with a fresh proof, then is
+`.keyRefused` (the clock); `unauthenticated` is `.signedOut` and the client makes no more
+requests. On a server that doesn't require sign-in a refused token reads as an anonymous caller,
+so the device-only routes answer `device_credential_required`: that renews (which is definitive)
+and retries once. Signing out an old in-page browser session first checks, with its cookie, that
+it isn't this device's own browser session, which would sign the device out.
 
 Differences from bb-menubar's copy: several pairings instead of one; an optional access group
 (which uses the data protection keychain); `mint` is public and returns `expiresAt`; messages
@@ -35,3 +60,9 @@ xcodebuild -scheme BBConnectKit -destination 'platform=iOS Simulator,name=iPhone
 In the iOS simulator a bare test bundle has no Keychain entitlement, so the real-Keychain tests
 are skipped there (`KeychainAvailability`); bb shell's hosted `HostedKeychainTests` cover the
 iOS Keychain with the access group.
+
+Every proof the client tests send goes through `BBProofVerifier`, a Swift copy of bb's
+`verifyDpopProof` with its replay cache. `LiveDeviceAccessTests` is opt-in: it runs the whole
+sign-in against a throwaway bb 0.52.0 that requires sign-in (its doc comment has the recipe:
+`bb-app@0.52.0` from npm under `mktemp -d`, its own ports, `BBCONNECTKIT_LIVE_ORIGIN` and
+`BBCONNECTKIT_LIVE_CODE_FILE`). Never point it at a bb you use.

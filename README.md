@@ -27,10 +27,10 @@ bb 0.52.0's `/api/v1/access/*` routes as bb's own phone app uses them (get-bb/bb
 | Type | What it does |
 | --- | --- |
 | `DeviceSigningKey`, `DeviceKeys` | P-256 key: `SecureEnclaveDeviceKey` where `SecureEnclave.isAvailable` (the iOS simulator and Apple-silicon Macs report one), else `SoftwareDeviceKey` |
-| `DPoP` | `proof` (ES256, `r ‖ s`), `htu` as bb normalizes it, `thumbprint` (RFC 7638), `accessTokenHash` (`ath`) |
+| `DPoP` | `proof` (ES256, `r ‖ s`), `htu` as bb normalizes it (WHATWG URL: IP literals in their short form, `[::1]`, `127.0.0.1`), `thumbprint` (RFC 7638), `accessTokenHash` (`ath`) |
 | `DeviceAccess` | One sign-in: origin, `serverId`, stored key, credential id, label, access token and expiries, `renewedAt`. Validated, redacted when printed. `label(deviceName:)` → `<name> · bb shell` |
 | `DeviceAccessStore` / `KeychainDeviceAccessStore` | One item per origin (account = `scheme://host[:port]`), `AfterFirstUnlockThisDeviceOnly`, optional access group |
-| `DeviceAccessClient` | `probe`, `redeem` and `signOutBrowserSession` (static); per sign-in: `renew` (single-flight, stores the result), `renewIfIdle` (at most daily), `mintBrowserSession`, `session`, `signOut` |
+| `DeviceAccessClient` | `probe`, `redeem` and `signOutBrowserSession` (static); per sign-in: `renew` (single-flight, stores the result), `renewIfIdle` (at most daily), `mintBrowserSession`, `session`, `signOut`, `forget` |
 | `DeviceBrowserSession` | The 1-hour `bb_session_<port>` cookie for a web view (`cookie(for:)`: HttpOnly, Secure only over https) |
 | `DeviceAccessError` | bb's error codes mapped as bb's app maps them; `isSignedOut`, `isTransient` |
 
@@ -39,7 +39,9 @@ renews and retries once; `invalid_dpop_proof` retries once with a fresh proof, t
 `.keyRefused` (the clock); `unauthenticated` is `.signedOut` and the client makes no more
 requests. A renewed token the store didn't keep doesn't stop the request it was for
 (`storageProblem` says so). `unauthenticated` is `.signedOut` only on a request that carried the
-device's sign-in. On a server that doesn't require sign-in a refused token reads as an anonymous caller,
+device's sign-in. `signOut` (whatever bb answered) and `forget` end the client before the app
+removes the stored sign-in: it sends nothing more, and a renewal or request still out is dropped
+when it comes back, so a late renewal can't write a forgotten sign-in back. On a server that doesn't require sign-in a refused token reads as an anonymous caller,
 so the device-only routes answer `device_credential_required`: that renews (which is definitive)
 and retries once. Signing out an old in-page browser session first checks, with its cookie, that
 it isn't this device's own browser session, which would sign the device out.

@@ -11,7 +11,10 @@ import Foundation
 /// sign-in: renewals are single-flight, and each renewed token is written to
 /// the store, since a renewal needs the latest token kept. The client never
 /// deletes the stored sign-in: after `signOut`, or once bb has said it is
-/// signed out, the app removes it.
+/// signed out, the app removes it. `signOut` and `forget` end the client
+/// first, whatever bb answered, so nothing it still has out (a renewal runs
+/// on in its own task even when its caller is cancelled) writes the sign-in
+/// back or hands a result to anyone.
 ///
 /// Every request goes to the sign-in's own origin only, through `http`, which
 /// must not follow redirects (`URLSessionHTTPClient` doesn't): a redirect
@@ -27,6 +30,11 @@ public actor DeviceAccessClient {
     /// requests carry on; the app reports this (the stored token is older
     /// but still renews, since bb renews from an older token).
     public private(set) var storageProblem: String?
+    /// Ended here by `forget` or `signOut`, whatever bb answered.
+    public private(set) var isForgotten = false
+    /// Neither signed out nor forgotten: the client still makes requests and
+    /// keeps what its renewals bring back.
+    public var isActive: Bool { !isSignedOut && !isForgotten }
 
     private let key: any DeviceSigningKey
     private let store: (any DeviceAccessStore)?
@@ -250,10 +258,15 @@ public actor DeviceAccessClient {
     /// open sockets go at once, and bb's Devices list no longer shows it
     /// (Q4: best effort before the host is forgotten). Returns whether bb no
     /// longer accepts the sign-in, which includes one it had already let go.
-    /// Afterwards the client is signed out.
+    ///
+    /// Afterwards the client is forgotten (`forget`), also when bb couldn't
+    /// be told or wouldn't sign it out: the app removes the sign-in next (Q4).
+    /// A client already forgotten can't ask bb any more, so it answers false.
     @discardableResult
     public func signOut() async throws(DeviceAccessError) -> Bool {
+        defer { forget() }
         if isSignedOut { return true }
+        guard !isForgotten else { return false }
         do {
             if try await signOutOnce() { return markSignedOut() }
             // A server that doesn't require sign-in takes a token it refuses
@@ -262,8 +275,19 @@ public actor DeviceAccessClient {
             try await renewForRequest()
             return try await signOutOnce() ? markSignedOut() : false
         } catch .signedOut {
-            return markSignedOut()
+            // bb said so (marked where it was read), or `forget` came first.
+            return isSignedOut
         }
+    }
+
+    /// Ends this client here, at once and for good, whether or not bb has
+    /// heard of it: no later call makes a request, and a renewal or request
+    /// already out is dropped when it comes back (`.signedOut`), storing and
+    /// returning nothing. Call it before removing the stored sign-in, so a
+    /// late renewal can't write it back, nor over a newer sign-in to the
+    /// same origin. `signOut` does it too.
+    public func forget() {
+        isForgotten = true
     }
 
     private func signOutOnce() async throws(DeviceAccessError) -> Bool {
@@ -284,7 +308,7 @@ public actor DeviceAccessClient {
     /// (which says for sure whether the sign-in is live) and retries once.
     /// Any other answer is the caller's to read.
     private func signedSend(_ method: String, path: String) async throws(DeviceAccessError) -> (Data, HTTPURLResponse) {
-        guard !isSignedOut else { throw .signedOut }
+        guard isActive else { throw .signedOut }
         if access.isAccessTokenDue(now: now()) { try await renewForRequest() }
         let url = try Self.url(origin: access.origin, path: path)
         var renewed = false
@@ -298,6 +322,9 @@ public actor DeviceAccessClient {
                 forHTTPHeaderField: "DPoP"
             )
             let (data, response) = try await Self.send(request, http: http, secrets: [token])
+            // Forgotten or signed out while the request was out: its answer
+            // is no one's any more.
+            guard isActive else { throw .signedOut }
             guard response.statusCode == 401 else { return (data, response) }
             switch Self.errorCode(data) {
             case "access_token_expired" where !renewed, "device_credential_required" where !renewed:
@@ -329,7 +356,7 @@ public actor DeviceAccessClient {
 
     private func performRenewal() async -> Result<DeviceAccess, DeviceAccessError> {
         do throws(DeviceAccessError) {
-            guard !isSignedOut else { throw .signedOut }
+            guard isActive else { throw .signedOut }
             let url = try Self.url(origin: access.origin, path: Self.tokenPath)
             var data = Data()
             var response: HTTPURLResponse?
@@ -339,12 +366,14 @@ public actor DeviceAccessClient {
                 // A renewal's proof has no `ath` (bb checks it against no token).
                 request.setValue(try Self.proof(key: key, method: "POST", url: url, accessToken: nil, now: now()), forHTTPHeaderField: "DPoP")
                 (data, response) = try await Self.send(request, http: http, secrets: [access.accessToken])
+                // Signed out or forgotten while the renewal was out (`signOut`,
+                // `forget`, or another call told so): never bring the sign-in
+                // back, nor store it, nor try again. Nothing below suspends, so
+                // the store is written only by a client still active.
+                guard isActive else { throw .signedOut }
                 guard response?.statusCode == 401, Self.errorCode(data) == "invalid_dpop_proof" else { break }
             }
             guard let response else { throw .unreachable("no answer") }
-            // Signed out while the renewal was out (`signOut`, or another
-            // call told so): never bring the sign-in back, nor store it.
-            guard !isSignedOut else { throw .signedOut }
             if response.statusCode == 401, Self.errorCode(data) == "unauthenticated" {
                 markSignedOut()
                 throw .signedOut

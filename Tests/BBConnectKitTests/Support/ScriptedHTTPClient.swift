@@ -30,11 +30,38 @@ actor ScriptedHTTPClient: HTTPClient {
         if let path { delays[path] = delay } else { self.delay = delay }
     }
 
+    // A barrier: requests to a held path wait, whatever their caller does
+    // (cancelled or not), until the test releases them.
+    private var heldPaths: Set<String> = []
+    private var waiting: [String: [CheckedContinuation<Void, Never>]] = [:]
+    private var arrivals: [String: [CheckedContinuation<Void, Never>]] = [:]
+
+    func hold(_ path: String) {
+        heldPaths.insert(path)
+    }
+
+    /// Returns once a request to the held `path` is waiting.
+    func held(_ path: String) async {
+        if waiting[path]?.isEmpty == false { return }
+        await withCheckedContinuation { arrivals[path, default: []].append($0) }
+    }
+
+    func release(_ path: String) {
+        heldPaths.remove(path)
+        for request in waiting.removeValue(forKey: path) ?? [] { request.resume() }
+    }
+
     var paths: [String] { requests.compactMap { $0.url?.path() } }
 
     func send(_ request: URLRequest) async throws -> (Data, HTTPURLResponse) {
         requests.append(request)
         let path = request.url?.path() ?? ""
+        if heldPaths.contains(path) {
+            await withCheckedContinuation { request in
+                waiting[path, default: []].append(request)
+                for arrival in arrivals.removeValue(forKey: path) ?? [] { arrival.resume() }
+            }
+        }
         let wait = delays[path] ?? delay
         if wait > .zero { try await Task.sleep(for: wait) }
         var queue = scripts[path] ?? [.json(404, #"{"code":"not_found","message":"Not found"}"#)]

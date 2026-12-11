@@ -523,6 +523,8 @@ struct DeviceAccessClientTests {
         guard case .failure(let error) = result else { Issue.record("signed out"); return }
         #expect(error.isTransient)
         #expect(await !client.isSignedOut)
+        // Ended here all the same: the app forgets the host next (Q4).
+        #expect(await !client.isActive)
     }
 
     // MARK: - An older in-page browser session (Q8)
@@ -689,6 +691,98 @@ struct DeviceAccessClientTests {
         #expect(throws: Never.self) { try verifier.verify(request, expectedJkt: nil, accessToken: nil, now: F.now).get() }
     }
 
+
+    // MARK: - Forgetting (review pass 1 of #26)
+
+    static let tokenPath = "/api/v1/access/token"
+
+    @Test("a sign-out bb never heard still ends the client: a renewal that comes back later stores nothing")
+    func failedSignOutThenLateRenewal() async throws {
+        let http = ScriptedHTTPClient()
+        await http.answer(Self.tokenPath, Self.renewed)
+        await http.hold(Self.tokenPath)
+        await http.script("/api/v1/access/sign-out", .failure(URLError(.notConnectedToInternet)))
+        let old = try F.access(renewedAt: F.now.addingTimeInterval(-86_400))
+        let store = FakeDeviceAccessStore([old])
+        let client = try DeviceAccessClient(access: old, store: store, http: http, now: { F.now })
+
+        // The daily renewal goes out and waits at the barrier.
+        let caller = Task { await Self.result { () throws(DeviceAccessError) in try await client.renewIfIdle() } }
+        await http.held(Self.tokenPath)
+
+        // Forget: the sign-out can't reach bb (Q4: best effort), and the app
+        // removes the sign-in anyway.
+        let signOut = await Self.result { () throws(DeviceAccessError) in try await client.signOut() }
+        guard case .failure(let error) = signOut else { Issue.record("signed out"); return }
+        #expect(error.isTransient)
+        try store.delete(origin: old.origin)
+        caller.cancel()
+
+        await http.release(Self.tokenPath)
+        #expect(await caller.value == .failure(.signedOut))
+        #expect(try store.loadAll().accesses.isEmpty)
+        #expect(store.saveCount == 0)
+        #expect(await client.access == old)
+        #expect(await !client.isActive)
+        #expect(await !client.isSignedOut)
+
+        // Nothing more goes out.
+        let sent = await http.requests.count
+        #expect(await Self.result { () throws(DeviceAccessError) in try await client.mintBrowserSession() }.map { _ in true } == .failure(.signedOut))
+        #expect(await Self.result { () throws(DeviceAccessError) in try await client.renew() }.map { _ in true } == .failure(.signedOut))
+        #expect(await http.requests.count == sent)
+    }
+
+    @Test("forget() drops a renewal still out, and never overwrites the sign-in that replaced it")
+    func forgetDropsALateRenewal() async throws {
+        let http = ScriptedHTTPClient()
+        await http.answer(Self.tokenPath, Self.renewed)
+        await http.hold(Self.tokenPath)
+        let old = try F.access()
+        let store = FakeDeviceAccessStore([old])
+        let client = try DeviceAccessClient(access: old, store: store, http: http, now: { F.now })
+
+        let caller = Task { await Self.result { () throws(DeviceAccessError) in try await client.renew() } }
+        await http.held(Self.tokenPath)
+        await client.forget()
+        #expect(await !client.isActive)
+        try store.delete(origin: old.origin)
+        // A new sign-in at the same origin, kept by another client.
+        let replacement = try F.access(token: "bbt_replacement.mac")
+        try store.save(replacement)
+
+        await http.release(Self.tokenPath)
+        #expect(await caller.value == .failure(.signedOut))
+        let kept = try store.load(origin: old.origin)
+        #expect(kept == replacement)
+        #expect(await client.access == old)
+    }
+
+    @Test("forget() drops a request's answer that comes back after it")
+    func forgetDropsALateAnswer() async throws {
+        let http = ScriptedHTTPClient()
+        await http.answer("/api/v1/access/device-browser-sessions", Self.browserSession)
+        await http.hold("/api/v1/access/device-browser-sessions")
+        let (client, _) = try Self.client(http)
+
+        let mint = Task { await Self.result { () throws(DeviceAccessError) in try await client.mintBrowserSession() }.map { _ in true } }
+        await http.held("/api/v1/access/device-browser-sessions")
+        await client.forget()
+        await http.release("/api/v1/access/device-browser-sessions")
+        #expect(await mint.value == .failure(.signedOut))
+    }
+
+    @Test("a forgotten client sends nothing, and can no longer say bb signed it out")
+    func forgottenSendsNothing() async throws {
+        let http = ScriptedHTTPClient()
+        await http.answer("/api/v1/access/sign-out", #"{"signedOut":true}"#)
+        let (client, _) = try Self.client(http)
+        await client.forget()
+        #expect(await Self.result { () throws(DeviceAccessError) in try await client.session() }.map { _ in true } == .failure(.signedOut))
+        #expect(await Self.result { () throws(DeviceAccessError) in try await client.renewIfIdle(interval: 0) } == .failure(.signedOut))
+        #expect(try await !client.signOut())
+        #expect(await http.requests.isEmpty)
+    }
 
     @Test("no error message carries a token, a cookie or a code")
     func messagesCarryNoSecrets() {

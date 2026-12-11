@@ -55,13 +55,16 @@ public enum DPoP {
     }
 
     /// The URL a proof names, as bb normalizes it (`normalizeDpopHtu`, WHATWG
-    /// URL rules): lowercase scheme and host, the scheme's default port
-    /// dropped, an empty path as `/`, no query, no fragment, `ws`/`wss` as
-    /// `http`/`https`. Nil for any other scheme or a URL without a host.
+    /// URL rules): lowercase scheme, the host as WHATWG writes it
+    /// (`WHATWGHost`: IP literals in their short form), the scheme's default
+    /// port dropped, an empty path as `/`, no query, no fragment, `ws`/`wss`
+    /// as `http`/`https`. Nil for any other scheme, a URL without a host, or
+    /// a host WHATWG refuses.
     public static func htu(for url: URL) -> String? {
         guard var components = URLComponents(url: url, resolvingAgainstBaseURL: false),
               let scheme = components.scheme?.lowercased(),
-              let host = components.host, !host.isEmpty
+              let host = components.host, !host.isEmpty,
+              let whatwgHost = WHATWGHost.serialized(host)
         else { return nil }
         let normalizedScheme: String
         switch scheme {
@@ -70,7 +73,7 @@ public enum DPoP {
         default: return nil
         }
         components.scheme = normalizedScheme
-        components.host = host.lowercased()
+        components.host = whatwgHost
         if components.port == (normalizedScheme == "https" ? 443 : 80) { components.port = nil }
         if components.percentEncodedPath.isEmpty { components.percentEncodedPath = "/" }
         components.percentEncodedQuery = nil

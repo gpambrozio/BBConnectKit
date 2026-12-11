@@ -90,6 +90,58 @@ struct DPoPTests {
         #expect(DPoP.htu(for: try #require(URL(string: url))) == htu)
     }
 
+    // Each expected string is Node 26.7's `new URL(input)`, origin plus
+    // pathname (the ws case read as http), pinned here rather than computed:
+    // bb compares a proof's htu with exactly that.
+    @Test(
+        "htu writes IP literals as WHATWG URL does, as bb reads the request",
+        arguments: [
+            ("http://[0:0:0:0:0:0:0:1]:38886/api/v1/access/token", "http://[::1]:38886/api/v1/access/token"),
+            ("http://[::ffff:192.168.1.2]:38886/x?y#z", "http://[::ffff:c0a8:102]:38886/x"),
+            ("http://[::FFFF:7F00:1]:8080/", "http://[::ffff:7f00:1]:8080/"),
+            ("https://[2001:DB8:0:0:1:0:0:1]:443/a", "https://[2001:db8::1:0:0:1]/a"),
+            ("http://[2001:db8:0:0:1:0:0:0]/", "http://[2001:db8:0:0:1::]/"),
+            ("http://[1:0:0:2:0:0:0:3]/", "http://[1:0:0:2::3]/"),
+            ("http://[0:0:0:0:0:0:0:0]/", "http://[::]/"),
+            ("http://[::1.2.3.4]/", "http://[::102:304]/"),
+            ("http://[1:2:3:4:5:6:7:8]:80/", "http://[1:2:3:4:5:6:7:8]/"),
+            ("http://[fe80::0001]/", "http://[fe80::1]/"),
+            ("ws://[0::1]:8080/a", "http://[::1]:8080/a"),
+            ("http://127.1:38886/", "http://127.0.0.1:38886/"),
+            ("http://0x7f.0.0.1/", "http://127.0.0.1/"),
+            ("http://0177.0.0.1/", "http://127.0.0.1/"),
+            ("http://2130706433/", "http://127.0.0.1/"),
+            ("http://4294967295/", "http://255.255.255.255/"),
+            ("http://127.0.0.1./", "http://127.0.0.1/"),
+            ("http://00000000000000000000127.1/", "http://87.0.0.1/"),
+            ("http://1.0x00000000000000ff/", "http://1.0.0.255/"),
+            ("http://1.2.3.0x/", "http://1.2.3.0/"),
+            ("http://mini.local./", "http://mini.local./"),
+            ("http://example.1a/", "http://example.1a/"),
+        ]
+    )
+    func htuWritesIPLiteralsAsWHATWG(url: String, htu: String) throws {
+        #expect(DPoP.htu(for: try #require(URL(string: url))) == htu)
+    }
+
+    @Test(
+        "htu refuses a host WHATWG URL refuses (Node throws on each)",
+        arguments: ["http://256.0.0.1/", "http://1.2.3.4.5/", "http://0x100000000/", "http://[fe80::1%25en0]/"]
+    )
+    func htuRefusesWhatWHATWGRefuses(url: String) throws {
+        #expect(DPoP.htu(for: try #require(URL(string: url))) == nil)
+    }
+
+    @Test("a proof for an expanded IPv6 origin names the address as bb writes it; the origin itself is kept")
+    func proofForExpandedIPv6() throws {
+        let origin = "http://[0:0:0:0:0:0:0:1]:38886"
+        #expect(DeviceAccess.origin(of: try #require(URL(string: origin + "/threads"))) == origin)
+        let proof = try DPoP.proof(key: Self.fixedKey, method: "POST", url: try #require(URL(string: origin + "/api/v1/access/token")))
+        let payload = try #require(proof.split(separator: ".").dropFirst().first.flatMap { base64URLDecoded(String($0)) })
+        let json = try #require(try JSONSerialization.jsonObject(with: payload) as? [String: Any])
+        #expect(json["htu"] as? String == "http://[::1]:38886/api/v1/access/token")
+    }
+
     @Test("htu refuses anything but http(s) and ws(s)")
     func htuRefusesOtherSchemes() throws {
         #expect(DPoP.htu(for: try #require(URL(string: "ftp://mini.local/a"))) == nil)

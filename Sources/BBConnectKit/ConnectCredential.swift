@@ -60,7 +60,9 @@ public struct Pairing: Codable, Equatable, Sendable {
         return (1...maxTokenLength).contains(bytes.count) && bytes.allSatisfy { (0x21...0x7E).contains($0) }
     }
 
-    static let redacted = "<redacted>"
+    /// What every rendering shows in place of a credential. Public so an app
+    /// can redact its own secrets the same way.
+    public static let redacted = "<redacted>"
 }
 
 /// Which field made a pairing invalid. Messages name the field only.

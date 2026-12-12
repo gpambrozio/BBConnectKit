@@ -46,7 +46,11 @@ public enum ConnectHealthFinding: Equatable, Sendable {
 /// and which statuses mean what are copied from there.
 public enum ConnectHealth {
     static let path = "/api/connect/servers"
-    static let credentialHeader = "x-bb-connect-machine"
+    /// The header the relay takes a pairing's credential in, on every HTTP
+    /// request to the paired server (not on a `/ws` upgrade: see
+    /// `ConnectSession`). Public so an app's own requests through the relay
+    /// can carry it.
+    public static let credentialHeader = "x-bb-connect-machine"
 
     /// Asks the paired server's relay which of the account's servers are
     /// live. Never throws: every outcome is a finding.

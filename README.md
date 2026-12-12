@@ -6,8 +6,37 @@ Keychain. And bb 0.52.0's device sign-in for servers reached directly (DPoP-boun
 credentials). iOS 17+ and macOS 14+, Foundation, Security and CryptoKit only, no dependencies.
 
 Taken out of bb-menubar (`BBIconPackage/Sources/BBIconCore/Connect`, `Server/HTTPClient.swift`,
-`ErrorText.swift`, and `failureText` from `Server/APIModels.swift`) at 6775bdf, same owner,
-AGPL-3.0, so bb shell and bb-menubar share one copy. bb-menubar does not use it yet.
+`ErrorText.swift`, and `failureText` from `Server/APIModels.swift`) at 6775bdf, same owner, so bb
+shell (iOS) and bb Icon (bb-menubar) share one copy. It lived in bb-shell-ios as a local package
+(`BBConnectKit/`) until it moved here with its history; it was AGPL-3.0 there and is MIT here
+(`LICENSE`). bb shell uses it; bb-menubar does not yet.
+
+## Adding it as a dependency
+
+There are no tagged releases yet, so pin a revision.
+
+In a `Package.swift`:
+
+```swift
+dependencies: [
+    .package(url: "https://github.com/gpambrozio/BBConnectKit", revision: "<commit sha>"),
+],
+targets: [
+    .target(name: "MyApp", dependencies: [
+        .product(name: "BBConnectKit", package: "BBConnectKit"),
+    ]),
+]
+```
+
+In an Xcode project: File → Add Package Dependencies…, enter
+`https://github.com/gpambrozio/BBConnectKit`, choose Dependency Rule "Commit" with the revision,
+and add the `BBConnectKit` library to the app target. The repository is private for now, so Xcode
+and `swift package resolve` need a GitHub account with access (Xcode → Settings → Accounts, or git
+credentials for `github.com`).
+
+To work on the kit from an app that uses it, drag a local clone of this repository into the app's
+Xcode project (or workspace): a local package with the same name overrides the remote one until it
+is removed. Commit and push the change here, then move the app's pinned revision to the new commit.
 
 | Type | What it does |
 | --- | --- |
@@ -22,7 +51,8 @@ AGPL-3.0, so bb shell and bb-menubar share one copy. bb-menubar does not use it 
 
 bb 0.52.0's `/api/v1/access/*` routes as bb's own phone app uses them (get-bb/bb desktop-v0.52.0,
 `apps/server/src/routes/access.ts`, `apps/mobile/src/lib/device-auth/`). The design is
-`firstmate/data/bb-shell-device-sign-in-spec/report.md` and the owner's `decisions.md` beside it.
+`firstmate/data/bb-shell-device-sign-in-spec/report.md` (the owner's planning notes, outside this
+repository) and the owner's `decisions.md` beside it.
 
 | Type | What it does |
 | --- | --- |
@@ -62,11 +92,15 @@ xcodebuild -scheme BBConnectKit -destination 'platform=iOS Simulator,name=iPhone
 ```
 
 In the iOS simulator a bare test bundle has no Keychain entitlement, so the real-Keychain tests
-are skipped there (`KeychainAvailability`); bb shell's hosted `HostedKeychainTests` cover the
-iOS Keychain with the access group.
+are skipped there (`KeychainAvailability`); bb shell's hosted `HostedKeychainTests` (in
+bb-shell-ios) cover the iOS Keychain with the access group.
 
 Every proof the client tests send goes through `BBProofVerifier`, a Swift copy of bb's
 `verifyDpopProof` with its replay cache. `LiveDeviceAccessTests` is opt-in: it runs the whole
 sign-in against a throwaway bb 0.52.0 that requires sign-in (its doc comment has the recipe:
 `bb-app@0.52.0` from npm under `mktemp -d`, its own ports, `BBCONNECTKIT_LIVE_ORIGIN` and
 `BBCONNECTKIT_LIVE_CODE_FILE`). Never point it at a bb you use.
+
+## Licence
+
+MIT (`LICENSE`).

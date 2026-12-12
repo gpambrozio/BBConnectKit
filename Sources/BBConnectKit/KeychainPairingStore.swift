@@ -101,6 +101,14 @@ public struct KeychainPairingStore: PairingStore {
     /// item. Returns the moved pairing, or nil when there was none. An old
     /// item that does not read as a pairing is deleted and nil returned: it
     /// could never be used, and pairing again replaces it.
+    ///
+    /// The old item may be in this store's own service (bb-menubar keeps
+    /// `br.eng.gustavo.bb-menubar.connect` and moves from its fixed account
+    /// to one per handle). Then an old item whose pairing's handle is the old
+    /// account name already is this store's item for that handle, and is
+    /// left where it is: saving it and then deleting the old item would
+    /// delete the pairing. Only without an access group, where the old and
+    /// the new item are one and the same.
     @discardableResult
     public func migrateSingleAccountItem(service legacyService: String, account: String = "pairing") throws -> Pairing? {
         let legacy: [String: Any] = [
@@ -119,6 +127,9 @@ public struct KeychainPairingStore: PairingStore {
         default: throw KeychainPairingStoreError.status(status, operation: .load)
         }
         let pairing = (result as? Data).flatMap { try? JSONDecoder().decode(Pairing.self, from: $0) }
+        if let pairing, legacyService == service, accessGroup == nil, pairing.handle == account {
+            return pairing
+        }
         if let pairing { try save(pairing) }
         let deleted = SecItemDelete(legacy as CFDictionary)
         guard deleted == errSecSuccess || deleted == errSecItemNotFound else {

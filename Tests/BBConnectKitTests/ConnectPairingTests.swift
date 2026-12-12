@@ -20,6 +20,18 @@ struct ConnectPairingTests {
         return (try await ConnectPairing.redeem(code: code, http: http), http)
     }
 
+    /// The JSON body of the one request `redeem` sent for a device named
+    /// `name`.
+    private func sentBody(deviceName name: String?) async throws -> [String: Any] {
+        let http = FakeHTTPClient()
+        await http.respond(Self.redeemPath, body: Self.answer(serverUrl: "https://example-mini.getbb.app"))
+        _ = try await ConnectPairing.redeem(code: "ABCD-1234", deviceName: name, http: http)
+        let requests = await http.requests
+        try #require(requests.count == 1)
+        let object = try JSONSerialization.jsonObject(with: try #require(requests[0].httpBody))
+        return try #require(object as? [String: Any])
+    }
+
     /// The error `redeem` throws for this answer, or nil if it did not throw
     /// one of its own.
     private func redeemError(status: Int, body: String) async -> ConnectPairingError? {
@@ -79,6 +91,49 @@ struct ConnectPairingTests {
         #expect(request.value(forHTTPHeaderField: "Origin") == nil)
         let body = try JSONSerialization.jsonObject(with: try #require(request.httpBody)) as? [String: String]
         #expect(body == ["code": "ABCD-1234"])
+    }
+
+    @Test("a device's name goes with the code as deviceName, and nothing else is added")
+    func redeemSendsDeviceName() async throws {
+        let body = try await sentBody(deviceName: "Test Mac")
+        #expect(body as? [String: String] == ["code": "ABCD-1234", "deviceName": "Test Mac"])
+    }
+
+    /// getbb.app revokes a pairing that has a kind and goes unused for 14
+    /// days, and a pairing can sit unused for longer than that.
+    @Test("never sends a kind, with or without a name", arguments: ["Test Mac", nil, ""] as [String?])
+    func redeemSendsNoKind(name: String?) async throws {
+        let body = try await sentBody(deviceName: name)
+        #expect(body["kind"] == nil)
+        #expect(Set(body.keys).isSubset(of: ["code", "deviceName"]))
+    }
+
+    /// A blank name would be refused by getbb.app's `min(1)` and null by its
+    /// `optional()`, either of which refuses the whole request; so it is left out.
+    @Test("a device with no name sends no deviceName field at all", arguments: [nil, "", "   ", "\n\t", "\u{FEFF}"] as [String?])
+    func redeemOmitsBlankName(name: String?) async throws {
+        let body = try await sentBody(deviceName: name)
+        #expect(body.keys.sorted() == ["code"])
+    }
+
+    @Test("the device's name is trimmed and cut to the 128 UTF-16 units getbb.app takes", arguments: [
+        ("  Studio \n", "Studio"),
+        (String(repeating: "a", count: 128), String(repeating: "a", count: 128)),
+        (String(repeating: "a", count: 129), String(repeating: "a", count: 128)),
+        (String(repeating: "a", count: 300), String(repeating: "a", count: 128)),
+        // A cut that would leave a trailing space drops it, as getbb.app would.
+        (String(repeating: "a", count: 127) + " b", String(repeating: "a", count: 127)),
+        // 😀 is two UTF-16 units; a cut never splits one.
+        (String(repeating: "a", count: 127) + "😀", String(repeating: "a", count: 127)),
+        (String(repeating: "😀", count: 70), String(repeating: "😀", count: 64)),
+        // é as e + combining accent is one character of two units.
+        (String(repeating: "a", count: 127) + "e\u{301}", String(repeating: "a", count: 127)),
+    ])
+    func redeemTrimsName(name: String, expected: String) async throws {
+        let body = try await sentBody(deviceName: name)
+        let sent = try #require(body["deviceName"] as? String)
+        #expect(sent == expected)
+        #expect(sent.utf16.count <= 128)
     }
 
     @Test("a good answer becomes a pairing named by its server's label", arguments: [

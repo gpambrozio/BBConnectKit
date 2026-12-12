@@ -197,6 +197,36 @@ struct KeychainPairingStoreTests {
         #expect(try store.migrateSingleAccountItem(service: legacyService) == nil)
     }
 
+    @Test("a single-account item in the store's own service moves to its handle", .enabled(if: KeychainAvailability.usable))
+    func migratesWithinOwnService() throws {
+        let service = Self.testService()
+        let store = KeychainPairingStore(service: service)
+        defer { Self.clean(service) }
+        try Self.plant(
+            #"{"serverURL":"https://mini.getbb.app","handle":"mini","machineId":"m-mini","credential":"cred-test-mini"}"#,
+            service: service, account: "pairing"
+        )
+        // Before the move, the old item reads as unreadable under its account.
+        #expect(try store.loadAll() == StoredPairings(unreadableHandles: ["pairing"]))
+        #expect(try store.migrateSingleAccountItem(service: service) == Self.pairing("mini"))
+        #expect(try store.loadAll() == StoredPairings(pairings: [try Self.pairing("mini")]))
+        #expect(try store.migrateSingleAccountItem(service: service) == nil)
+        #expect(try store.loadAll() == StoredPairings(pairings: [try Self.pairing("mini")]))
+    }
+
+    /// A server whose handle is the old account's name: its item is already
+    /// where the store keeps it, so moving it must not delete it.
+    @Test("an item in the store's own service already under its handle stays", .enabled(if: KeychainAvailability.usable))
+    func migrationKeepsItemAlreadyInPlace() throws {
+        let service = Self.testService()
+        let store = KeychainPairingStore(service: service)
+        defer { Self.clean(service) }
+        let pairing = try Self.pairing("pairing")
+        try store.save(pairing)
+        #expect(try store.migrateSingleAccountItem(service: service) == pairing)
+        #expect(try store.loadAll() == StoredPairings(pairings: [pairing]))
+    }
+
     @Test("an unreadable single-account item is dropped, not moved", .enabled(if: KeychainAvailability.usable))
     func migrationDropsUnreadableItem() throws {
         let legacyService = Self.testService()

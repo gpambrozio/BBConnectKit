@@ -54,8 +54,9 @@ public struct Pairing: Codable, Equatable, Sendable {
 
     /// One to `maxTokenLength` visible ASCII characters: no space, tab, CR,
     /// LF, or anything outside ASCII, so the value cannot split or corrupt
-    /// the header it is sent in.
-    static func isHeaderToken(_ value: String) -> Bool {
+    /// the header it is sent in. Public so an app can hold its own header
+    /// secrets (bb's local access token) to the same rule.
+    public static func isHeaderToken(_ value: String) -> Bool {
         let bytes = value.utf8
         return (1...maxTokenLength).contains(bytes.count) && bytes.allSatisfy { (0x21...0x7E).contains($0) }
     }

@@ -5,6 +5,12 @@ desktop-session cookie, probing whether a paired server is live, and keeping pai
 Keychain. And bb 0.52.0's device sign-in for servers reached directly (DPoP-bound device
 credentials). iOS 17+ and macOS 14+, Foundation, Security and CryptoKit only, no dependencies.
 
+> [!IMPORTANT]
+> **Unofficial.** BBConnectKit is not made by, affiliated with, or endorsed by bb's makers. It is a
+> client of getbb.app and of bb endpoints that bb does not document (bb Connect's relay routes and
+> bb's device sign-in routes), written from bb's own sources and live behaviour. bb can change
+> those endpoints in any release, and this kit may break when it does.
+
 Taken out of bb-menubar (`BBIconPackage/Sources/BBIconCore/Connect`, `Server/HTTPClient.swift`,
 `ErrorText.swift`, and `failureText` from `Server/APIModels.swift`) at 6775bdf, same owner, so bb
 shell (iOS) and bb Icon (bb-menubar) share one copy. It lived in bb-shell-ios as a local package

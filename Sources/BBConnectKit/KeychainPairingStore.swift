@@ -109,13 +109,19 @@ public struct KeychainPairingStore: PairingStore {
     /// left where it is (below); nil when there is none or it does not read
     /// as a pairing. Running it again finds nothing more to do.
     ///
-    /// Each old item is found, read and deleted through its persistent
-    /// reference, so no other item is touched: on iOS a query without an
-    /// access group matches the item in every group the app has, the one
-    /// this store has just saved to among them.
+    /// Only within one access group: this store's (`accessGroup`; with none,
+    /// the items with no group, which is every item of macOS's file-based
+    /// keychain). An old item anywhere else — another group, or any group at
+    /// all for an iOS store without one, whose writes go to a default group
+    /// it cannot name — is a `KeychainMigrationConflict`, thrown before
+    /// anything is read, written or deleted: every old item stays where it
+    /// is. Moving across groups could pick between two credentials for one
+    /// handle, or leave the only copy readable by the group being retired.
     ///
-    /// The old item may be where this store keeps its own: the same service,
-    /// and this store's access group (any group, when the store has none).
+    /// Each old item is found, read and deleted through its persistent
+    /// reference, so no other item is touched.
+    ///
+    /// The old item may be where this store keeps its own: the same service.
     /// bb-menubar moves from its fixed account to one per handle within its
     /// own service. There an item under `account` that names `account` as
     /// its handle is already this store's item for that server, and one that
@@ -124,14 +130,20 @@ public struct KeychainPairingStore: PairingStore {
     /// deleted: it could never be used, and pairing again replaces it.
     @discardableResult
     public func migrateSingleAccountItem(service legacyService: String, account: String = "pairing") throws -> Pairing? {
+        let found = try keychain({ () throws(KeychainStatus) in try KeychainItems.found(service: legacyService, account: account) })
+        guard found.allSatisfy({ isDestination(group: $0.accessGroup) }) else {
+            throw KeychainMigrationConflict(
+                service: legacyService, account: account, groups: found.map(\.accessGroup), destination: accessGroup
+            )
+        }
         var moved: Pairing?
         var kept: Pairing?
-        for item in try keychain({ () throws(KeychainStatus) in try KeychainItems.found(service: legacyService, account: account) }) {
+        for item in found {
             // Gone since it was listed: nothing to move.
             guard let data = try keychain({ () throws(KeychainStatus) in try KeychainItems.data(of: item) }) else { continue }
             // The decoder's own error is dropped: it can quote the data.
             let pairing = try? JSONDecoder().decode(Pairing.self, from: data)
-            switch migrationStep(legacyService: legacyService, account: account, itemGroup: item.accessGroup, pairing: pairing) {
+            switch migrationStep(legacyService: legacyService, account: account, pairing: pairing) {
             case .keep:
                 kept = kept ?? pairing
                 continue
@@ -158,11 +170,37 @@ public struct KeychainPairingStore: PairingStore {
         case drop
     }
 
-    /// The step for an old item of `legacyService` under `account`, in
-    /// `itemGroup`, that reads as `pairing` (nil when it does not).
-    func migrationStep(legacyService: String, account: String, itemGroup: String?, pairing: Pairing?) -> MigrationStep {
-        let inStore = legacyService == service && (accessGroup == nil || itemGroup == accessGroup)
+    /// Whether an old item in `group` is where this store writes: its
+    /// access group exactly, and no group when it has none.
+    func isDestination(group: String?) -> Bool {
+        group == accessGroup
+    }
+
+    /// The step for an old item of `legacyService` under `account`, in this
+    /// store's access group, that reads as `pairing` (nil when it does not).
+    func migrationStep(legacyService: String, account: String, pairing: Pairing?) -> MigrationStep {
+        let inStore = legacyService == service
         guard let pairing else { return inStore ? .keep : .drop }
         return inStore && pairing.handle == account.lowercased() ? .keep : .move
+    }
+}
+
+/// An item kept the old way is in another access group than the store
+/// writes to, so `migrateSingleAccountItem` left every old item where it is
+/// rather than guess. Names the groups, never an item's data. Pairing again
+/// does not remove the old items; deleting them is the app's call.
+public struct KeychainMigrationConflict: MessageError, Equatable, Sendable {
+    public let service: String
+    public let account: String
+    /// The access group of each old item found; nil for an item with none.
+    public let groups: [String?]
+    /// The group the store writes to; nil when it names none.
+    public let destination: String?
+
+    public var message: String {
+        let found = groups.map { $0 ?? "no access group" }.joined(separator: ", ")
+        return "A bb Connect pairing kept the old way (\(service), account \(account)) is in another Keychain access group "
+            + "(\(found)) than this app keeps pairings in (\(destination ?? "no access group")), so it was left where it is. "
+            + "Pair again to use bb Connect."
     }
 }

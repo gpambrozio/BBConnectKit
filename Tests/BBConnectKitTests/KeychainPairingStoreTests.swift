@@ -262,38 +262,66 @@ struct KeychainPairingStoreTests {
         #expect(try store.loadAll() == StoredPairings(unreadableHandles: ["pairing"]))
     }
 
-    /// Where an old item is relative to the store decides its fate. With an
-    /// access group (bb shell's), only an item in that group is the store's
-    /// own; a query without a group matches it in every group, so this is
-    /// what keeps a second run from moving, or deleting, what the first run
-    /// saved. The access group itself needs an entitlement, so the Keychain
-    /// side of this runs inside an app that has one:
-    /// `HostedChecks/KeychainMigration/run.sh`.
-    @Test("each old item is kept, moved or dropped by where it is and what it holds", arguments: [
-        // The store's own service, no access group: every item there is its.
-        (nil, "own", nil, "pairing", KeychainPairingStore.MigrationStep.keep),
-        (nil, "own", nil, nil, .keep),
-        (nil, "own", nil, "mini", .move),
-        (nil, "own", "TEAM.app", "pairing", .keep),
-        // The store's own service and an access group.
-        ("TEAM.shared", "own", "TEAM.shared", "pairing", .keep),
-        ("TEAM.shared", "own", "TEAM.shared", nil, .keep),
-        ("TEAM.shared", "own", "TEAM.shared", "mini", .move),
-        ("TEAM.shared", "own", "TEAM.app", "pairing", .move),
-        ("TEAM.shared", "own", "TEAM.app", nil, .drop),
-        ("TEAM.shared", "own", nil, "pairing", .move),
-        // Another service: never the store's.
-        (nil, "legacy", nil, "pairing", .move),
-        (nil, "legacy", nil, nil, .drop),
-        ("TEAM.shared", "legacy", "TEAM.shared", "pairing", .move),
-        ("TEAM.shared", "legacy", "TEAM.shared", nil, .drop),
-    ] as [(String?, String, String?, String?, KeychainPairingStore.MigrationStep)])
-    func migrationSteps(
-        storeGroup: String?, legacy: String, itemGroup: String?, handle: String?, expected: KeychainPairingStore.MigrationStep
-    ) throws {
-        let store = KeychainPairingStore(service: "own", accessGroup: storeGroup)
+    /// An old item in the store's own service is its own when it names the
+    /// old account as its handle, or cannot be read; anywhere else an
+    /// unreadable one is dropped.
+    @Test("each old item in the store's group is kept, moved or dropped by what it holds", arguments: [
+        ("own", "pairing", KeychainPairingStore.MigrationStep.keep),
+        ("own", nil, .keep),
+        ("own", "mini", .move),
+        ("legacy", "pairing", .move),
+        ("legacy", "mini", .move),
+        ("legacy", nil, .drop),
+    ] as [(String, String?, KeychainPairingStore.MigrationStep)])
+    func migrationSteps(legacy: String, handle: String?, expected: KeychainPairingStore.MigrationStep) throws {
+        let store = KeychainPairingStore(service: "own", accessGroup: "TEAM.shared")
         let pairing = try handle.map(Self.pairing)
-        #expect(store.migrationStep(legacyService: legacy, account: "pairing", itemGroup: itemGroup, pairing: pairing) == expected)
+        #expect(store.migrationStep(legacyService: legacy, account: "pairing", pairing: pairing) == expected)
+    }
+
+    /// Only an item in exactly the group the store writes to is moved. An iOS
+    /// store with no group writes to a default group it cannot name, so any
+    /// grouped item is a conflict for it; on macOS the file-based keychain's
+    /// items have no group. The access groups need an entitlement, so the
+    /// Keychain side of this runs inside an app that has one:
+    /// `HostedChecks/KeychainMigration/run.sh`.
+    @Test("an old item is moved only from the group the store writes to", arguments: [
+        ("TEAM.shared", "TEAM.shared", true),
+        ("TEAM.shared", "TEAM.app", false),
+        ("TEAM.shared", nil, false),
+        (nil, nil, true),
+        (nil, "TEAM.app", false),
+    ] as [(String?, String?, Bool)])
+    func migrationDestination(storeGroup: String?, itemGroup: String?, expected: Bool) {
+        #expect(KeychainPairingStore(service: "own", accessGroup: storeGroup).isDestination(group: itemGroup) == expected)
+    }
+
+    /// The macOS side of the conflict: a store with an access group (the data
+    /// protection keychain) and an old item in the file-based keychain, which
+    /// has none. Nothing is read or written there, so no entitlement is needed.
+    @Test("an old item in another group is a conflict, and stays", .enabled(if: KeychainAvailability.usable))
+    func migrationConflictLeavesItem() throws {
+        let legacyService = Self.testService()
+        defer { Self.clean(legacyService) }
+        try Self.plant(
+            #"{"serverURL":"https://mini.getbb.app","handle":"mini","machineId":"m-mini","credential":"cred-test-mini"}"#,
+            service: legacyService, account: "pairing"
+        )
+        let store = KeychainPairingStore(service: Self.testService(), accessGroup: "TEAM.shared")
+        #expect(throws: KeychainMigrationConflict(
+            service: legacyService, account: "pairing", groups: [nil], destination: "TEAM.shared"
+        )) { try store.migrateSingleAccountItem(service: legacyService) }
+        #expect(try KeychainPairingStore(service: legacyService).loadAll() == StoredPairings(unreadableHandles: ["pairing"]))
+    }
+
+    @Test("a conflict names the groups and the service, nothing else")
+    func migrationConflictMessage() {
+        let conflict = KeychainMigrationConflict(
+            service: "old.service", account: "pairing", groups: ["TEAM.app", nil], destination: "TEAM.shared"
+        )
+        #expect(conflict.message == "A bb Connect pairing kept the old way (old.service, account pairing) is in another "
+            + "Keychain access group (TEAM.app, no access group) than this app keeps pairings in (TEAM.shared), "
+            + "so it was left where it is. Pair again to use bb Connect.")
     }
 
     @Test("an unreadable single-account item is dropped, not moved", .enabled(if: KeychainAvailability.usable))

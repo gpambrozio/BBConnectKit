@@ -43,11 +43,13 @@ sdk=$(xcrun --sdk iphonesimulator --show-sdk-path)
 # The entitlements go in the __entitlements section, as Xcode puts them for a
 # simulator build; the simulator refuses to spawn an ad-hoc signature that
 # carries them itself.
-# shellcheck disable=SC2046
-xcrun --sdk iphonesimulator swiftc -sdk "$sdk" -target arm64-apple-ios17.0-simulator -swift-version 6 \
-    -module-name kithost $(find "$root/Sources/BBConnectKit" -name '*.swift') "$here/main.swift" \
-    -o "$app/kithost" \
-    -Xlinker -sectcreate -Xlinker __TEXT -Xlinker __entitlements -Xlinker "$here/entitlements.plist"
+# The kit's sources go through xargs -0, so a path with spaces stays one
+# argument; they come last, after every option.
+find "$root/Sources/BBConnectKit" -name '*.swift' -print0 | xargs -0 \
+    xcrun --sdk iphonesimulator swiftc -sdk "$sdk" -target arm64-apple-ios17.0-simulator -swift-version 6 \
+    -module-name kithost -o "$app/kithost" \
+    -Xlinker -sectcreate -Xlinker __TEXT -Xlinker __entitlements -Xlinker "$here/entitlements.plist" \
+    "$here/main.swift"
 codesign -f -s - "$app" >/dev/null
 
 runtime=$(xcrun simctl list runtimes iOS | grep -oE 'com\.apple\.CoreSimulator\.SimRuntime\.iOS-[0-9]+(-[0-9]+)?$' | tail -1)

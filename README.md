@@ -45,7 +45,7 @@ version.
 | `Pairing` | One pairing: `https://<handle>.getbb.app`, machine id, credential (always redacted when printed) |
 | `ConnectSession` | `mint` → `Minted(value, expiresAt)` for a web view; `dialHeaders` for a `/ws` upgrade |
 | `ConnectHealth` | `probe` → `.live`, `.offline`, `.revoked`, `.unreachable`, `.unreadable` |
-| `PairingStore` / `KeychainPairingStore` | One item per handle (account = handle), optional access group; `handles()` lists every item from attributes alone (no secret read); `migrateSingleAccountItem` moves an old single-account item, from another service or the store's own, reading and deleting that item alone by its persistent reference |
+| `PairingStore` / `KeychainPairingStore` | One item per handle (account = handle), optional access group; `handles()` lists every item from attributes alone (no secret read); `migrateSingleAccountItem` moves an old single-account item, from another service or the store's own, reading and deleting that item alone by its persistent reference; only within the store's access group (no group: macOS's file-based keychain), and an old item in any other group is a `KeychainMigrationConflict`, thrown with every old item left in place |
 | `HTTPClient` / `URLSessionHTTPClient` | Ephemeral, cookie-less, never follows redirects |
 
 ### Device sign-in (`Sources/BBConnectKit/DeviceAccess/`)
@@ -96,7 +96,9 @@ In the iOS simulator a bare test bundle has no Keychain entitlement, so the real
 are skipped there (`KeychainAvailability`); bb shell's hosted `HostedKeychainTests` (in
 bb-shell-ios) cover the iOS Keychain with the access group. `HostedChecks/KeychainMigration/run.sh`
 runs `migrateSingleAccountItem` inside a throwaway iOS app that has an access group of its own
-and a shared one, on a simulator it creates and deletes; it is not part of `swift test`.
+and a shared one (moves within the group, a second run, and the two conflicts: one account in two
+groups, and an item outside a group-less store's default), on a simulator it creates and deletes;
+it is not part of `swift test`.
 
 Every proof the client tests send goes through `BBProofVerifier`, a Swift copy of bb's
 `verifyDpopProof` with its replay cache. `LiveDeviceAccessTests` is opt-in: it runs the whole

@@ -14,19 +14,22 @@ var failures = 0
     print((ok ? "PASS " : "FAIL ") + what)
     if !ok { failures += 1 }
 }
-func pairing(_ handle: String) -> Pairing {
-    try! Pairing(serverURL: URL(string: "https://\(handle).getbb.app")!, handle: handle, machineId: "m-\(handle)", credential: "cred-test-\(handle)")
+func pairing(_ handle: String, credential: String? = nil) -> Pairing {
+    try! Pairing(
+        serverURL: URL(string: "https://\(handle).getbb.app")!, handle: handle, machineId: "m-\(handle)",
+        credential: credential ?? "cred-test-\(handle)"
+    )
 }
-@MainActor func plant(_ p: Pairing, service: String, group: String) {
+@MainActor func plant(_ p: Pairing, service: String, group: String, account: String = "pairing") {
     let status = SecItemAdd([
         kSecClass as String: kSecClassGenericPassword,
         kSecAttrService as String: service,
-        kSecAttrAccount as String: "pairing",
+        kSecAttrAccount as String: account,
         kSecAttrAccessGroup as String: group,
         kSecUseDataProtectionKeychain as String: true,
         kSecValueData as String: try! JSONEncoder().encode(p),
     ] as CFDictionary, nil)
-    check(status == errSecSuccess, "planted an item in \(group == appGroup ? "the app's group" : "the shared group") (status \(status))")
+    check(status == errSecSuccess, "planted \(account) in \(group == appGroup ? "the app's group" : "the shared group") (status \(status))")
 }
 func groups(service: String) -> [String] {
     var result: CFTypeRef?
@@ -43,30 +46,59 @@ func clean(_ service: String) {
     SecItemDelete([kSecClass as String: kSecClassGenericPassword, kSecAttrService as String: service] as CFDictionary)
 }
 
-// 1. bb shell's shape, same service: an old item for a server named
-// "pairing" in the app's group moves into the shared group; twice.
+// 1. bb Icon's shape, in bb shell's group: an item in the store's own
+// service and group for a server named "pairing" is already in place; twice.
 do {
     let service = "com.gpambrozio.kithost.test.\(UUID().uuidString)"
     defer { clean(service) }
-    plant(pairing("pairing"), service: service, group: appGroup)
-    let store = KeychainPairingStore(service: service, accessGroup: sharedGroup)
-    let first = try? store.migrateSingleAccountItem(service: service)
-    check(first == pairing("pairing"), "first run returns the moved pairing")
-    check(groups(service: service) == ["pairing@shared"], "first run leaves one item, in the shared group: \(groups(service: service))")
-    _ = try? store.migrateSingleAccountItem(service: service)
-    check(groups(service: service) == ["pairing@shared"], "second run leaves it there: \(groups(service: service))")
-    check((try? store.loadAll().pairings) == [pairing("pairing")], "the store loads it")
-}
-// 2. An old item for "mini" in the app's group while the shared group
-// already holds the store's item for a server named "pairing".
-do {
-    let service = "com.gpambrozio.kithost.test.\(UUID().uuidString)"
-    defer { clean(service) }
-    plant(pairing("mini"), service: service, group: appGroup)
     plant(pairing("pairing"), service: service, group: sharedGroup)
     let store = KeychainPairingStore(service: service, accessGroup: sharedGroup)
-    _ = try? store.migrateSingleAccountItem(service: service)
-    check(groups(service: service) == ["mini@shared", "pairing@shared"], "moving mini deletes only the old item: \(groups(service: service))")
+    check((try? store.migrateSingleAccountItem(service: service)) == pairing("pairing"), "1: the first run returns the pairing in place")
+    check((try? store.migrateSingleAccountItem(service: service)) == pairing("pairing"), "1: so does the second")
+    check(groups(service: service) == ["pairing@shared"], "1: it stays, alone: \(groups(service: service))")
+}
+// 2. bb shell's shape: the spike's item in the store's group, another
+// service; the store already holds a server named "pairing".
+do {
+    let legacy = "com.gpambrozio.kithost.legacy.\(UUID().uuidString)"
+    let service = "com.gpambrozio.kithost.test.\(UUID().uuidString)"
+    defer { clean(legacy); clean(service) }
+    plant(pairing("mini"), service: legacy, group: sharedGroup)
+    plant(pairing("pairing"), service: service, group: sharedGroup)
+    let store = KeychainPairingStore(service: service, accessGroup: sharedGroup)
+    check((try? store.migrateSingleAccountItem(service: legacy)) == pairing("mini"), "2: the spike's pairing moves")
+    check(groups(service: service) == ["mini@shared", "pairing@shared"], "2: beside the one there: \(groups(service: service))")
+    check(groups(service: legacy) == [], "2: the old item is gone: \(groups(service: legacy))")
+    check((try? store.migrateSingleAccountItem(service: legacy)) == nil, "2: a second run finds nothing")
+}
+// 3. Two groups hold distinct credentials for one handle under the old
+// account: a conflict, and both originals stay; nothing is written.
+do {
+    let legacy = "com.gpambrozio.kithost.legacy.\(UUID().uuidString)"
+    let service = "com.gpambrozio.kithost.test.\(UUID().uuidString)"
+    defer { clean(legacy); clean(service) }
+    plant(pairing("mini", credential: "cred-test-app"), service: legacy, group: appGroup)
+    plant(pairing("mini", credential: "cred-test-shared"), service: legacy, group: sharedGroup)
+    let store = KeychainPairingStore(service: service, accessGroup: sharedGroup)
+    var conflict = false
+    do { _ = try store.migrateSingleAccountItem(service: legacy) } catch is KeychainMigrationConflict { conflict = true } catch {}
+    check(conflict, "3: two groups for one account are a conflict")
+    check(groups(service: legacy) == ["pairing@app", "pairing@shared"], "3: both originals stay: \(groups(service: legacy))")
+    check(groups(service: service) == [], "3: nothing is written: \(groups(service: service))")
+}
+// 4. A store with no group (it writes to the app's own, the default) and an
+// old item in the shared group: a conflict; the item stays where it is, and
+// nothing is returned as if it had moved.
+do {
+    let service = "com.gpambrozio.kithost.test.\(UUID().uuidString)"
+    defer { clean(service) }
+    plant(pairing("mini"), service: service, group: sharedGroup)
+    let store = KeychainPairingStore(service: service)
+    var conflict = false
+    var returned: Pairing?
+    do { returned = try store.migrateSingleAccountItem(service: service) } catch is KeychainMigrationConflict { conflict = true } catch {}
+    check(conflict && returned == nil, "4: an item outside the store's group is a conflict")
+    check(groups(service: service) == ["pairing@shared"], "4: it stays where it was: \(groups(service: service))")
 }
 print(failures == 0 ? "ALL PASSED" : "\(failures) FAILED")
 exit(failures == 0 ? 0 : 1)

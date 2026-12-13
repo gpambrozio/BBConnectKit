@@ -54,13 +54,16 @@ public struct Pairing: Codable, Equatable, Sendable {
 
     /// One to `maxTokenLength` visible ASCII characters: no space, tab, CR,
     /// LF, or anything outside ASCII, so the value cannot split or corrupt
-    /// the header it is sent in.
-    static func isHeaderToken(_ value: String) -> Bool {
+    /// the header it is sent in. Public so an app can hold its own header
+    /// secrets (bb's local access token) to the same rule.
+    public static func isHeaderToken(_ value: String) -> Bool {
         let bytes = value.utf8
         return (1...maxTokenLength).contains(bytes.count) && bytes.allSatisfy { (0x21...0x7E).contains($0) }
     }
 
-    static let redacted = "<redacted>"
+    /// What every rendering shows in place of a credential. Public so an app
+    /// can redact its own secrets the same way.
+    public static let redacted = "<redacted>"
 }
 
 /// Which field made a pairing invalid. Messages name the field only.
@@ -120,9 +123,19 @@ public protocol PairingStore: Sendable {
     /// Removes the pairing stored under `handle`. Removing one that is not
     /// there is not an error.
     func delete(handle: String) throws
+    /// The handle of every stored item, readable or not, without reading what
+    /// any of them holds: what removing them all needs, so an item whose
+    /// secret this app may no longer read can still be removed. Defaults to
+    /// the handles `loadAll()` names.
+    func handles() throws -> [String]
 }
 
 public extension PairingStore {
+    func handles() throws -> [String] {
+        let stored = try loadAll()
+        return stored.pairings.map(\.handle) + stored.unreadableHandles
+    }
+
     /// The pairing stored under `handle`, or nil.
     func load(handle: String) throws -> Pairing? {
         let wanted = handle.lowercased()

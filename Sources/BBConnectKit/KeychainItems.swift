@@ -98,6 +98,71 @@ struct KeychainItems: Sendable {
     }
 }
 
+/// One item found by `KeychainItems.found(service:account:)`: a persistent
+/// reference, through which it alone is read and deleted, and the access
+/// group it is in, if the Keychain names one.
+struct FoundItem: Sendable {
+    let reference: Data
+    let accessGroup: String?
+}
+
+extension KeychainItems {
+    /// Every generic password of `service` under `account`, wherever this
+    /// app may read it: no access group is given, so on iOS that is every
+    /// group the app has, and on macOS it is the file-based keychain.
+    /// Attributes and references only, never data.
+    static func found(service: String, account: String) throws(KeychainStatus) -> [FoundItem] {
+        let query: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: service,
+            kSecAttrAccount as String: account,
+            kSecReturnAttributes as String: true,
+            kSecReturnPersistentRef as String: true,
+            kSecMatchLimit as String: kSecMatchLimitAll,
+        ]
+        var result: CFTypeRef?
+        let status = SecItemCopyMatching(query as CFDictionary, &result)
+        switch status {
+        case errSecSuccess: break
+        case errSecItemNotFound: return []
+        default: throw KeychainStatus(status: status, operation: .load)
+        }
+        return (result as? [[String: Any]] ?? []).compactMap { attributes in
+            guard let reference = attributes[kSecValuePersistentRef as String] as? Data else { return nil }
+            return FoundItem(reference: reference, accessGroup: attributes[kSecAttrAccessGroup as String] as? String)
+        }
+    }
+
+    /// The data of the item `reference` names, or nil if it is gone.
+    static func data(of item: FoundItem) throws(KeychainStatus) -> Data? {
+        let query: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecValuePersistentRef as String: item.reference,
+            kSecReturnData as String: true,
+            kSecMatchLimit as String: kSecMatchLimitOne,
+        ]
+        var result: CFTypeRef?
+        let status = SecItemCopyMatching(query as CFDictionary, &result)
+        switch status {
+        case errSecSuccess: return result as? Data ?? Data()
+        case errSecItemNotFound: return nil
+        default: throw KeychainStatus(status: status, operation: .load)
+        }
+    }
+
+    /// Deletes the item `reference` names and no other. Deleting one that
+    /// is gone is not an error.
+    static func delete(_ item: FoundItem) throws(KeychainStatus) {
+        let status = SecItemDelete([
+            kSecClass as String: kSecClassGenericPassword,
+            kSecValuePersistentRef as String: item.reference,
+        ] as CFDictionary)
+        guard status == errSecSuccess || status == errSecItemNotFound else {
+            throw KeychainStatus(status: status, operation: .delete)
+        }
+    }
+}
+
 /// A Keychain call that did not succeed, and what it was for.
 struct KeychainStatus: Error, Equatable, Sendable {
     enum Operation: String, Sendable {

@@ -1,7 +1,7 @@
 import Foundation
 
 /// Why pairing did not happen. The first four are about what was pasted; the
-/// rest are getbb.app's answer, named as bb 0.44.0's own client names them
+/// rest are getbb.app's answer, named as bb 0.52.0's own client names them
 /// (`codeForStatus` in `packages/connect-client/src/redeem-machine.ts`), in
 /// the words of the design's pairing table.
 ///
@@ -95,16 +95,59 @@ public enum ConnectPairing {
         return code
     }
 
-    /// Redeems `code` at getbb.app. The request carries the code and a
-    /// content type, nothing else: no credential exists yet, and this client
-    /// sends no `Origin`.
+    /// The longest `deviceName` getbb.app accepts. Its redeem route
+    /// (`apps/web/src/routes/api.connect.redeem-machine.tsx` on get-bb/bb
+    /// `main`, from get-bb/bb#7195) validates the field as
+    /// `z.string().trim().min(1).max(128).optional()`, and refuses the whole
+    /// request, code unspent, as `invalid-request` when it does not fit. zod
+    /// counts JavaScript string length: UTF-16 code units.
+    static let maxDeviceNameLength = 128
+
+    /// What `deviceName` carries for a device named `name`: the name
+    /// trimmed, then cut to `maxDeviceNameLength` UTF-16 code units at a
+    /// character boundary, as bb's desktop app trims and slices its hostname.
+    /// Nil when nothing is left, so the field is omitted rather than refused.
+    static func deviceName(from name: String?) -> String? {
+        // JavaScript's `trim` also strips U+FEFF, which Foundation's set lacks.
+        let blank = CharacterSet.whitespacesAndNewlines.union(CharacterSet(charactersIn: "\u{FEFF}"))
+        var kept = ""
+        var units = 0
+        for character in (name ?? "").trimmingCharacters(in: blank) {
+            units += character.utf16.count
+            guard units <= maxDeviceNameLength else { break }
+            kept.append(character)
+        }
+        let trimmed = kept.trimmingCharacters(in: blank)
+        return trimmed.isEmpty ? nil : trimmed
+    }
+
+    /// Redeems `code` at getbb.app without naming the device: 0.1.0's
+    /// signature, kept so a reference to it (`ConnectPairing.redeem(code:http:)`)
+    /// still compiles.
+    public static func redeem(code: String, http: any HTTPClient) async throws -> Pairing {
+        try await redeem(code: code, deviceName: nil, http: http)
+    }
+
+    /// Redeems `code` at getbb.app. The request carries the code, the
+    /// device's name as `deviceName` when there is one (see
+    /// `deviceName(from:)`), and a content type, nothing else: no credential
+    /// exists yet, and this client sends no `Origin`. The name is what
+    /// getbb.app/dashboard lists the device as; without it the row has
+    /// nothing to tell it apart.
+    ///
+    /// No `kind` is sent, though the route takes one (`desktop`, `mobile`,
+    /// `host`): getbb.app revokes a pairing that has a kind and is not used
+    /// within 14 days of pairing (`isAbandonedPairing` in
+    /// `apps/web/src/server/api.ts`), and a pairing can sit unused for longer
+    /// than that (bb Icon's does whenever its Mac's own bb is running). A
+    /// pairing without a kind is never revoked automatically.
     ///
     /// A non-2xx answer is classified by its status and, when the body is
     /// `{error}`, its wire error. bb's client reads the body as JSON first
     /// and calls any non-JSON body unreadable; here a non-JSON refusal is
     /// still classified by status, so a proxy's HTML 502 reads as getbb.app
     /// being unreachable rather than as a bad answer.
-    public static func redeem(code: String, http: any HTTPClient) async throws -> Pairing {
+    public static func redeem(code: String, deviceName name: String?, http: any HTTPClient) async throws -> Pairing {
         let code = code.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !code.isEmpty else { throw ConnectPairingError.emptyInput }
         var components = URLComponents()
@@ -115,14 +158,16 @@ public enum ConnectPairing {
         var request = URLRequest(url: url)
         request.httpMethod = "POST"
         request.setValue("application/json", forHTTPHeaderField: "content-type")
-        request.httpBody = try JSONEncoder().encode(RedeemRequest(code: code))
+        request.httpBody = try JSONEncoder().encode(RedeemRequest(code: code, deviceName: deviceName(from: name)))
 
         let data: Data
         let response: HTTPURLResponse
         do {
             (data, response) = try await http.send(request)
         } catch {
-            throw ConnectPairingError.unreachable(errorText(error))
+            // The code is unspent when the request fails, and a transport
+            // error may quote the body it was sending.
+            throw ConnectPairingError.unreachable(scrubbing(code, from: errorText(error)))
         }
         guard (200..<300).contains(response.statusCode) else {
             let wireError = (try? JSONDecoder().decode(WireError.self, from: data))?.error ?? ""
@@ -142,7 +187,7 @@ public enum ConnectPairing {
         return pairing
     }
 
-    /// bb 0.44.0's `codeForStatus`, in the same order.
+    /// bb 0.52.0's `codeForStatus`, in the same order.
     static func refusal(status: Int, wireError: String) -> ConnectPairingError {
         if wireError == "machine-limit" { return .machineLimit }
         if wireError == "already-used" || status == 409 { return .alreadyUsed }
@@ -183,8 +228,13 @@ public enum ConnectPairing {
         let apex: String?
     }
 
+    /// Exactly the fields sent. A nil `deviceName` is left out of the JSON
+    /// (synthesized `Encodable` uses `encodeIfPresent`), never sent as null,
+    /// which the route's `optional()` would refuse. There is no `kind` here
+    /// on purpose; see `redeem`.
     private struct RedeemRequest: Encodable {
         let code: String
+        let deviceName: String?
     }
 
     private struct RedeemAnswer: Decodable {

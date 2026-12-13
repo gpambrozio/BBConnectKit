@@ -47,6 +47,7 @@ struct KeychainPairingStoreTests {
         try store.save(studio)
         try store.save(mini)
         #expect(try store.loadAll().pairings == [mini, studio])
+        #expect(try store.handles().sorted() == ["mini", "studio"])
         #expect(try store.load(handle: "studio") == studio)
 
         let newMini = try Pairing(
@@ -125,6 +126,7 @@ struct KeychainPairingStoreTests {
         let stored = try store.loadAll()
         #expect(stored.pairings == [try Self.pairing("studio")])
         #expect(stored.unreadableHandles == ["mini"])
+        #expect(try store.handles() == ["mini", "studio"])
         // Forgetting it removes it.
         try store.delete(handle: "mini")
         #expect(try store.loadAll().unreadableHandles.isEmpty)
@@ -225,6 +227,73 @@ struct KeychainPairingStoreTests {
         try store.save(pairing)
         #expect(try store.migrateSingleAccountItem(service: service) == pairing)
         #expect(try store.loadAll() == StoredPairings(pairings: [pairing]))
+    }
+
+    @Test("a server whose handle is the old account's name keeps its moved pairing when the move runs again", .enabled(if: KeychainAvailability.usable))
+    func migrationTwiceKeepsPairingNamedLikeAccount() throws {
+        let legacyService = Self.testService()
+        let service = Self.testService()
+        let store = KeychainPairingStore(service: service)
+        defer {
+            Self.clean(legacyService)
+            Self.clean(service)
+        }
+        let pairing = try Self.pairing("pairing")
+        try Self.plant(
+            #"{"serverURL":"https://pairing.getbb.app","handle":"pairing","machineId":"m-pairing","credential":"cred-test-pairing"}"#,
+            service: legacyService, account: "pairing"
+        )
+        #expect(try store.migrateSingleAccountItem(service: legacyService) == pairing)
+        #expect(try store.migrateSingleAccountItem(service: legacyService) == nil)
+        #expect(try store.loadAll() == StoredPairings(pairings: [pairing]))
+        #expect(try KeychainPairingStore(service: legacyService).loadAll() == StoredPairings())
+    }
+
+    /// In its own service, an unreadable item under the old account may be
+    /// this store's damaged item for a server of that name: it stays, for
+    /// `loadAll` to name, rather than vanishing.
+    @Test("an unreadable item under the old account in the store's own service stays, named", .enabled(if: KeychainAvailability.usable))
+    func migrationKeepsUnreadableItemInOwnService() throws {
+        let service = Self.testService()
+        let store = KeychainPairingStore(service: service)
+        defer { Self.clean(service) }
+        try Self.plant("garbled", service: service, account: "pairing")
+        #expect(try store.migrateSingleAccountItem(service: service) == nil)
+        #expect(try store.loadAll() == StoredPairings(unreadableHandles: ["pairing"]))
+    }
+
+    /// Where an old item is relative to the store decides its fate. With an
+    /// access group (bb shell's), only an item in that group is the store's
+    /// own; a query without a group matches it in every group, so this is
+    /// what keeps a second run from moving, or deleting, what the first run
+    /// saved. The access group itself needs an entitlement, so the Keychain
+    /// side of this runs inside an app that has one:
+    /// `HostedChecks/KeychainMigration/run.sh`.
+    @Test("each old item is kept, moved or dropped by where it is and what it holds", arguments: [
+        // The store's own service, no access group: every item there is its.
+        (nil, "own", nil, "pairing", KeychainPairingStore.MigrationStep.keep),
+        (nil, "own", nil, nil, .keep),
+        (nil, "own", nil, "mini", .move),
+        (nil, "own", "TEAM.app", "pairing", .keep),
+        // The store's own service and an access group.
+        ("TEAM.shared", "own", "TEAM.shared", "pairing", .keep),
+        ("TEAM.shared", "own", "TEAM.shared", nil, .keep),
+        ("TEAM.shared", "own", "TEAM.shared", "mini", .move),
+        ("TEAM.shared", "own", "TEAM.app", "pairing", .move),
+        ("TEAM.shared", "own", "TEAM.app", nil, .drop),
+        ("TEAM.shared", "own", nil, "pairing", .move),
+        // Another service: never the store's.
+        (nil, "legacy", nil, "pairing", .move),
+        (nil, "legacy", nil, nil, .drop),
+        ("TEAM.shared", "legacy", "TEAM.shared", "pairing", .move),
+        ("TEAM.shared", "legacy", "TEAM.shared", nil, .drop),
+    ] as [(String?, String, String?, String?, KeychainPairingStore.MigrationStep)])
+    func migrationSteps(
+        storeGroup: String?, legacy: String, itemGroup: String?, handle: String?, expected: KeychainPairingStore.MigrationStep
+    ) throws {
+        let store = KeychainPairingStore(service: "own", accessGroup: storeGroup)
+        let pairing = try handle.map(Self.pairing)
+        #expect(store.migrationStep(legacyService: legacy, account: "pairing", itemGroup: itemGroup, pairing: pairing) == expected)
     }
 
     @Test("an unreadable single-account item is dropped, not moved", .enabled(if: KeychainAvailability.usable))

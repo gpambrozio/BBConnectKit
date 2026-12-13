@@ -123,9 +123,19 @@ public protocol PairingStore: Sendable {
     /// Removes the pairing stored under `handle`. Removing one that is not
     /// there is not an error.
     func delete(handle: String) throws
+    /// The handle of every stored item, readable or not, without reading what
+    /// any of them holds: what removing them all needs, so an item whose
+    /// secret this app may no longer read can still be removed. Defaults to
+    /// the handles `loadAll()` names.
+    func handles() throws -> [String]
 }
 
 public extension PairingStore {
+    func handles() throws -> [String] {
+        let stored = try loadAll()
+        return stored.pairings.map(\.handle) + stored.unreadableHandles
+    }
+
     /// The pairing stored under `handle`, or nil.
     func load(handle: String) throws -> Pairing? {
         let wanted = handle.lowercased()

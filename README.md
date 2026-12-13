@@ -41,11 +41,11 @@ version.
 
 | Type | What it does |
 | --- | --- |
-| `ConnectPairing` | `parseInput` (a bare code, bb's QR JSON, or a link with `?code=`) and `redeem` → `Pairing`, sending the device's name (trimmed, at most 128 UTF-16 units) when given, and never a `kind` |
+| `ConnectPairing` | `parseInput` (a bare code, bb's QR JSON, or a link with `?code=`) and `redeem` → `Pairing`, sending the device's name (trimmed, at most 128 UTF-16 units) when given (`redeem(code:deviceName:http:)`; 0.1.0's `redeem(code:http:)` sends none), and never a `kind`; a transport failure's text is scrubbed of the code |
 | `Pairing` | One pairing: `https://<handle>.getbb.app`, machine id, credential (always redacted when printed) |
 | `ConnectSession` | `mint` → `Minted(value, expiresAt)` for a web view; `dialHeaders` for a `/ws` upgrade |
 | `ConnectHealth` | `probe` → `.live`, `.offline`, `.revoked`, `.unreachable`, `.unreadable` |
-| `PairingStore` / `KeychainPairingStore` | One item per handle (account = handle), optional access group; `migrateSingleAccountItem` moves an old single-account item, from another service or the store's own |
+| `PairingStore` / `KeychainPairingStore` | One item per handle (account = handle), optional access group; `handles()` lists every item from attributes alone (no secret read); `migrateSingleAccountItem` moves an old single-account item, from another service or the store's own, reading and deleting that item alone by its persistent reference |
 | `HTTPClient` / `URLSessionHTTPClient` | Ephemeral, cookie-less, never follows redirects |
 
 ### Device sign-in (`Sources/BBConnectKit/DeviceAccess/`)
@@ -94,7 +94,9 @@ xcodebuild -scheme BBConnectKit -destination 'platform=iOS Simulator,name=iPhone
 
 In the iOS simulator a bare test bundle has no Keychain entitlement, so the real-Keychain tests
 are skipped there (`KeychainAvailability`); bb shell's hosted `HostedKeychainTests` (in
-bb-shell-ios) cover the iOS Keychain with the access group.
+bb-shell-ios) cover the iOS Keychain with the access group. `HostedChecks/KeychainMigration/run.sh`
+runs `migrateSingleAccountItem` inside a throwaway iOS app that has an access group of its own
+and a shared one, on a simulator it creates and deletes; it is not part of `swift test`.
 
 Every proof the client tests send goes through `BBProofVerifier`, a Swift copy of bb's
 `verifyDpopProof` with its replay cache. `LiveDeviceAccessTests` is opt-in: it runs the whole

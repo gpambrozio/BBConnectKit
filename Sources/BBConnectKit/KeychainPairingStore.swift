@@ -86,6 +86,13 @@ public struct KeychainPairingStore: PairingStore {
         try keychain { () throws(KeychainStatus) in try items.delete(account: handle) }
     }
 
+    /// Every item's account, from attributes alone: no item's data is read,
+    /// so this works for an item whose secret the Keychain would not give
+    /// this app.
+    public func handles() throws -> [String] {
+        try keychain { () throws(KeychainStatus) in try items.accounts() }.sorted()
+    }
+
     /// Runs one Keychain call, naming a failure as this store's error.
     private func keychain<T>(_ call: () throws(KeychainStatus) -> T) throws(KeychainPairingStoreError) -> T {
         do {
@@ -95,46 +102,67 @@ public struct KeychainPairingStore: PairingStore {
         }
     }
 
-    /// Moves a pairing kept the old way, as the only item of `service` under
-    /// the fixed account `account` (bb shell's spike and bb-menubar both used
+    /// Moves a pairing kept the old way, as an item of `service` under the
+    /// fixed account `account` (bb shell's spike and bb-menubar both used
     /// `"pairing"`), into this store under its handle, then deletes the old
-    /// item. Returns the moved pairing, or nil when there was none. An old
-    /// item that does not read as a pairing is deleted and nil returned: it
-    /// could never be used, and pairing again replaces it.
+    /// item. Returns the pairing the old account holds: the one moved, or one
+    /// left where it is (below); nil when there is none or it does not read
+    /// as a pairing. Running it again finds nothing more to do.
     ///
-    /// The old item may be in this store's own service (bb-menubar keeps
-    /// `br.eng.gustavo.bb-menubar.connect` and moves from its fixed account
-    /// to one per handle). Then an old item whose pairing's handle is the old
-    /// account name already is this store's item for that handle, and is
-    /// left where it is: saving it and then deleting the old item would
-    /// delete the pairing. Only without an access group, where the old and
-    /// the new item are one and the same.
+    /// Each old item is found, read and deleted through its persistent
+    /// reference, so no other item is touched: on iOS a query without an
+    /// access group matches the item in every group the app has, the one
+    /// this store has just saved to among them.
+    ///
+    /// The old item may be where this store keeps its own: the same service,
+    /// and this store's access group (any group, when the store has none).
+    /// bb-menubar moves from its fixed account to one per handle within its
+    /// own service. There an item under `account` that names `account` as
+    /// its handle is already this store's item for that server, and one that
+    /// does not read as a pairing may be too; either stays, as `loadAll` reads
+    /// it. Anywhere else an old item that does not read as a pairing is
+    /// deleted: it could never be used, and pairing again replaces it.
     @discardableResult
     public func migrateSingleAccountItem(service legacyService: String, account: String = "pairing") throws -> Pairing? {
-        let legacy: [String: Any] = [
-            kSecClass as String: kSecClassGenericPassword,
-            kSecAttrService as String: legacyService,
-            kSecAttrAccount as String: account,
-        ]
-        var query = legacy
-        query[kSecReturnData as String] = true
-        query[kSecMatchLimit as String] = kSecMatchLimitOne
-        var result: CFTypeRef?
-        let status = SecItemCopyMatching(query as CFDictionary, &result)
-        switch status {
-        case errSecSuccess: break
-        case errSecItemNotFound: return nil
-        default: throw KeychainPairingStoreError.status(status, operation: .load)
+        var moved: Pairing?
+        var kept: Pairing?
+        for item in try keychain({ () throws(KeychainStatus) in try KeychainItems.found(service: legacyService, account: account) }) {
+            // Gone since it was listed: nothing to move.
+            guard let data = try keychain({ () throws(KeychainStatus) in try KeychainItems.data(of: item) }) else { continue }
+            // The decoder's own error is dropped: it can quote the data.
+            let pairing = try? JSONDecoder().decode(Pairing.self, from: data)
+            switch migrationStep(legacyService: legacyService, account: account, itemGroup: item.accessGroup, pairing: pairing) {
+            case .keep:
+                kept = kept ?? pairing
+                continue
+            case .move:
+                if let pairing {
+                    try save(pairing)
+                    moved = moved ?? pairing
+                }
+            case .drop:
+                break
+            }
+            try keychain { () throws(KeychainStatus) in try KeychainItems.delete(item) }
         }
-        let pairing = (result as? Data).flatMap { try? JSONDecoder().decode(Pairing.self, from: $0) }
-        if let pairing, legacyService == service, accessGroup == nil, pairing.handle == account {
-            return pairing
-        }
-        if let pairing { try save(pairing) }
-        let deleted = SecItemDelete(legacy as CFDictionary)
-        guard deleted == errSecSuccess || deleted == errSecItemNotFound else {
-            throw KeychainPairingStoreError.status(deleted, operation: .delete)
-        }
-        return pairing
+        return moved ?? kept
+    }
+
+    /// What `migrateSingleAccountItem` does with one old item.
+    enum MigrationStep: Equatable {
+        /// It is this store's own item: left alone.
+        case keep
+        /// Saved under its handle, then deleted.
+        case move
+        /// Deleted: it is not a pairing, and not this store's.
+        case drop
+    }
+
+    /// The step for an old item of `legacyService` under `account`, in
+    /// `itemGroup`, that reads as `pairing` (nil when it does not).
+    func migrationStep(legacyService: String, account: String, itemGroup: String?, pairing: Pairing?) -> MigrationStep {
+        let inStore = legacyService == service && (accessGroup == nil || itemGroup == accessGroup)
+        guard let pairing else { return inStore ? .keep : .drop }
+        return inStore && pairing.handle == account.lowercased() ? .keep : .move
     }
 }

@@ -242,6 +242,33 @@ struct ConnectPairingTests {
         }
     }
 
+    @Test("a transport error that quotes the request does not carry the unspent code")
+    func redeemTransportFailureScrubsCode() async throws {
+        let code = "code-test-unspent"
+        let http = TransportFailureHTTPClient(CodeEchoingError(code: code))
+        let error = await #expect(throws: ConnectPairingError.self) {
+            _ = try await ConnectPairing.redeem(code: code, http: http)
+        }
+        let message = try #require(error).message
+        // Booleans only, so a failure cannot print the code either.
+        let leaked = message.contains(code)
+        let redacted = message.contains(Pairing.redacted)
+        #expect(!leaked)
+        #expect(redacted)
+    }
+
+    @Test("0.1.0's two-argument redeem is still there to pass as a function, and names no device")
+    func twoArgumentRedeemReference() async throws {
+        let redeem: @Sendable (String, any HTTPClient) async throws -> Pairing = ConnectPairing.redeem(code:http:)
+        let http = FakeHTTPClient()
+        await http.respond(Self.redeemPath, body: Self.answer(serverUrl: "https://example-mini.getbb.app"))
+        #expect(try await redeem("ABCD-1234", http).handle == "example-mini")
+        let requests = await http.requests
+        try #require(requests.count == 1)
+        let object = try JSONSerialization.jsonObject(with: try #require(requests[0].httpBody))
+        #expect(try #require(object as? [String: Any]).keys.sorted() == ["code"])
+    }
+
     @Test("an empty code is refused before anything is sent")
     func redeemEmptyCode() async {
         let http = FakeHTTPClient()
@@ -338,6 +365,13 @@ struct ConnectPairingTests {
             #expect(throws: DecodingError.self) { try JSONDecoder().decode(Pairing.self, from: Data(planted.utf8)) }
         }
     }
+}
+
+/// A transport failure that quotes the body it was sending, as a diagnostic
+/// client might, so a test can show the code is scrubbed from it.
+private struct CodeEchoingError: MessageError {
+    let code: String
+    var message: String { #"connection reset while sending {"code":"\#(code)"}"# }
 }
 
 /// An HTTP client whose every request fails before an answer, as a request

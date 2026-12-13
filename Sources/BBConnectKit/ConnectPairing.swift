@@ -121,6 +121,13 @@ public enum ConnectPairing {
         return trimmed.isEmpty ? nil : trimmed
     }
 
+    /// Redeems `code` at getbb.app without naming the device: 0.1.0's
+    /// signature, kept so a reference to it (`ConnectPairing.redeem(code:http:)`)
+    /// still compiles.
+    public static func redeem(code: String, http: any HTTPClient) async throws -> Pairing {
+        try await redeem(code: code, deviceName: nil, http: http)
+    }
+
     /// Redeems `code` at getbb.app. The request carries the code, the
     /// device's name as `deviceName` when there is one (see
     /// `deviceName(from:)`), and a content type, nothing else: no credential
@@ -140,7 +147,7 @@ public enum ConnectPairing {
     /// and calls any non-JSON body unreadable; here a non-JSON refusal is
     /// still classified by status, so a proxy's HTML 502 reads as getbb.app
     /// being unreachable rather than as a bad answer.
-    public static func redeem(code: String, deviceName name: String? = nil, http: any HTTPClient) async throws -> Pairing {
+    public static func redeem(code: String, deviceName name: String?, http: any HTTPClient) async throws -> Pairing {
         let code = code.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !code.isEmpty else { throw ConnectPairingError.emptyInput }
         var components = URLComponents()
@@ -158,7 +165,9 @@ public enum ConnectPairing {
         do {
             (data, response) = try await http.send(request)
         } catch {
-            throw ConnectPairingError.unreachable(errorText(error))
+            // The code is unspent when the request fails, and a transport
+            // error may quote the body it was sending.
+            throw ConnectPairingError.unreachable(scrubbing(code, from: errorText(error)))
         }
         guard (200..<300).contains(response.statusCode) else {
             let wireError = (try? JSONDecoder().decode(WireError.self, from: data))?.error ?? ""

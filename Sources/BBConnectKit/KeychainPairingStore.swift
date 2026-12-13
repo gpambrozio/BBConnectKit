@@ -117,6 +117,9 @@ public struct KeychainPairingStore: PairingStore {
     /// anything is read, written or deleted: every old item stays where it
     /// is. Moving across groups could pick between two credentials for one
     /// handle, or leave the only copy readable by the group being retired.
+    /// So is more than one old item, even within the store's group (on macOS
+    /// a second file-based keychain in the search list can hold one too).
+    /// A conflict is thrown again at every call while the old items remain.
     ///
     /// Each old item is found, read and deleted through its persistent
     /// reference, so no other item is touched.
@@ -131,10 +134,8 @@ public struct KeychainPairingStore: PairingStore {
     @discardableResult
     public func migrateSingleAccountItem(service legacyService: String, account: String = "pairing") throws -> Pairing? {
         let found = try keychain({ () throws(KeychainStatus) in try KeychainItems.found(service: legacyService, account: account) })
-        guard found.allSatisfy({ isDestination(group: $0.accessGroup) }) else {
-            throw KeychainMigrationConflict(
-                service: legacyService, account: account, groups: found.map(\.accessGroup), destination: accessGroup
-            )
+        if let conflict = migrationConflict(service: legacyService, account: account, groups: found.map(\.accessGroup)) {
+            throw conflict
         }
         var moved: Pairing?
         var kept: Pairing?
@@ -170,6 +171,25 @@ public struct KeychainPairingStore: PairingStore {
         case drop
     }
 
+    /// Why the old items found, one per access group listed, cannot be moved
+    /// without guessing; nil when they can. More than one is never moved,
+    /// even within one group: on macOS a second file-based keychain in the
+    /// search list (an imported login keychain) can hold its own item with the
+    /// same service and account, and no group to tell them apart.
+    func migrationConflict(service legacyService: String, account: String, groups: [String?]) -> KeychainMigrationConflict? {
+        if groups.count > 1 {
+            return KeychainMigrationConflict(
+                service: legacyService, account: account, groups: groups, destination: accessGroup, reason: .several
+            )
+        }
+        if groups.contains(where: { !isDestination(group: $0) }) {
+            return KeychainMigrationConflict(
+                service: legacyService, account: account, groups: groups, destination: accessGroup, reason: .otherGroup
+            )
+        }
+        return nil
+    }
+
     /// Whether an old item in `group` is where this store writes: its
     /// access group exactly, and no group when it has none.
     func isDestination(group: String?) -> Bool {
@@ -185,22 +205,36 @@ public struct KeychainPairingStore: PairingStore {
     }
 }
 
-/// An item kept the old way is in another access group than the store
-/// writes to, so `migrateSingleAccountItem` left every old item where it is
-/// rather than guess. Names the groups, never an item's data. Pairing again
-/// does not remove the old items; deleting them is the app's call.
+/// The items kept the old way cannot be moved without guessing, so
+/// `migrateSingleAccountItem` left every one where it is. Names the groups,
+/// never an item's data. Pairing again does not remove the old items, and
+/// the migration finds them again at every call: deleting them, or not asking
+/// again, is the app's call.
 public struct KeychainMigrationConflict: MessageError, Equatable, Sendable {
+    public enum Reason: Equatable, Sendable {
+        /// An old item is in another access group than the store writes to.
+        case otherGroup
+        /// More than one old item answers to the service and account.
+        case several
+    }
+
     public let service: String
     public let account: String
     /// The access group of each old item found; nil for an item with none.
     public let groups: [String?]
     /// The group the store writes to; nil when it names none.
     public let destination: String?
+    public let reason: Reason
 
     public var message: String {
         let found = groups.map { $0 ?? "no access group" }.joined(separator: ", ")
-        return "A bb Connect pairing kept the old way (\(service), account \(account)) is in another Keychain access group "
-            + "(\(found)) than this app keeps pairings in (\(destination ?? "no access group")), so it was left where it is. "
+        let what = switch reason {
+        case .otherGroup:
+            "is in another Keychain access group (\(found)) than this app keeps pairings in (\(destination ?? "no access group"))"
+        case .several:
+            "is in the Keychain \(groups.count) times (access groups: \(found)), and nothing says which to keep"
+        }
+        return "A bb Connect pairing kept the old way (\(service), account \(account)) \(what), so it was left where it is. "
             + "Pair again to use bb Connect."
     }
 }

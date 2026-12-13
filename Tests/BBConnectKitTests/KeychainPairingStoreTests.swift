@@ -309,18 +309,50 @@ struct KeychainPairingStoreTests {
         )
         let store = KeychainPairingStore(service: Self.testService(), accessGroup: "TEAM.shared")
         #expect(throws: KeychainMigrationConflict(
-            service: legacyService, account: "pairing", groups: [nil], destination: "TEAM.shared"
+            service: legacyService, account: "pairing", groups: [nil], destination: "TEAM.shared", reason: .otherGroup
         )) { try store.migrateSingleAccountItem(service: legacyService) }
         #expect(try KeychainPairingStore(service: legacyService).loadAll() == StoredPairings(unreadableHandles: ["pairing"]))
     }
 
+    /// On macOS an imported login keychain beside the active one can hold a
+    /// second item for the same service and account, with no group either.
+    /// The search list is the Mac's, so this is checked on what the listing
+    /// found, before anything is read, written or deleted.
+    @Test("more than one old item is a conflict, even in the store's own group", arguments: [
+        (nil, [nil, nil] as [String?]),
+        ("TEAM.shared", ["TEAM.shared", "TEAM.shared"]),
+        ("TEAM.shared", ["TEAM.shared", "TEAM.app"]),
+    ] as [(String?, [String?])])
+    func migrationConflictForSeveral(storeGroup: String?, groups: [String?]) {
+        let store = KeychainPairingStore(service: "own", accessGroup: storeGroup)
+        #expect(store.migrationConflict(service: "legacy", account: "pairing", groups: groups)?.reason == .several)
+    }
+
+    @Test("one old item is moved from the store's group, and is a conflict from any other", arguments: [
+        ("TEAM.shared", "TEAM.shared", nil),
+        (nil, nil, nil),
+        ("TEAM.shared", "TEAM.app", KeychainMigrationConflict.Reason.otherGroup),
+        (nil, "TEAM.app", .otherGroup),
+    ] as [(String?, String?, KeychainMigrationConflict.Reason?)])
+    func migrationConflictForOne(storeGroup: String?, group: String?, expected: KeychainMigrationConflict.Reason?) {
+        let store = KeychainPairingStore(service: "own", accessGroup: storeGroup)
+        #expect(store.migrationConflict(service: "legacy", account: "pairing", groups: [group])?.reason == expected)
+        #expect(store.migrationConflict(service: "legacy", account: "pairing", groups: []) == nil)
+    }
+
     @Test("a conflict names the groups and the service, nothing else")
     func migrationConflictMessage() {
-        let conflict = KeychainMigrationConflict(
-            service: "old.service", account: "pairing", groups: ["TEAM.app", nil], destination: "TEAM.shared"
+        let other = KeychainMigrationConflict(
+            service: "old.service", account: "pairing", groups: ["TEAM.app"], destination: "TEAM.shared", reason: .otherGroup
         )
-        #expect(conflict.message == "A bb Connect pairing kept the old way (old.service, account pairing) is in another "
-            + "Keychain access group (TEAM.app, no access group) than this app keeps pairings in (TEAM.shared), "
+        #expect(other.message == "A bb Connect pairing kept the old way (old.service, account pairing) is in another "
+            + "Keychain access group (TEAM.app) than this app keeps pairings in (TEAM.shared), "
+            + "so it was left where it is. Pair again to use bb Connect.")
+        let several = KeychainMigrationConflict(
+            service: "old.service", account: "pairing", groups: [nil, nil], destination: nil, reason: .several
+        )
+        #expect(several.message == "A bb Connect pairing kept the old way (old.service, account pairing) is in the Keychain "
+            + "2 times (access groups: no access group, no access group), and nothing says which to keep, "
             + "so it was left where it is. Pair again to use bb Connect.")
     }
 

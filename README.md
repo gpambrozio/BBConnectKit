@@ -45,7 +45,7 @@ version.
 | `Pairing` | One pairing: `https://<handle>.getbb.app`, machine id, credential (always redacted when printed) |
 | `ConnectSession` | `mint` → `Minted(value, expiresAt)` for a web view; `dialHeaders` for a `/ws` upgrade |
 | `ConnectHealth` | `probe` → `.live`, `.offline`, `.revoked`, `.unreachable`, `.unreadable` |
-| `PairingStore` / `KeychainPairingStore` | One item per handle (account = handle), optional access group; `handles()` lists every item from attributes alone (no secret read); `migrateSingleAccountItem` moves an old single-account item, from another service or the store's own, reading and deleting that item alone by its persistent reference; only within the store's access group (no group: macOS's file-based keychain), and an old item in any other group is a `KeychainMigrationConflict`, thrown with every old item left in place |
+| `PairingStore` / `KeychainPairingStore` | One item per handle (account = handle), optional access group; `handles()` lists every item from attributes alone (no secret read); `migrateSingleAccountItem` moves an old single-account item, from another service or the store's own, reading and deleting that item alone by its persistent reference; only one item, and only within the store's access group (no group: macOS's file-based keychain); an old item in any other group, or more than one, is a `KeychainMigrationConflict` (`reason` `.otherGroup` or `.several`), thrown with every old item left in place, and again at every call while they remain |
 | `HTTPClient` / `URLSessionHTTPClient` | Ephemeral, cookie-less, never follows redirects |
 
 ### Device sign-in (`Sources/BBConnectKit/DeviceAccess/`)
@@ -84,6 +84,29 @@ app whose own wording is fixed (bb Icon's design names "bb Icon") words those ca
 keeps one pairing per Mac on top of `KeychainPairingStore`, in its old service
 (`br.eng.gustavo.bb-menubar.connect`), moving the old fixed-account item with
 `migrateSingleAccountItem` before it reads.
+
+### bb shell: before moving its pin off 0.1.0
+
+0.1.0 moved bb shell's spike item (service `com.gpambrozio.bbshell.connect`, account `pairing`)
+into the shared group from whatever group it was in. This version moves it only from the shared
+group, and throws `KeychainMigrationConflict` otherwise, leaving it in place. The spike
+(2026-12-01) wrote its item with no access group and had no Keychain-sharing entitlement, so on a
+device that still holds it, it is in the app-ID group, not `<team>.com.gpambrozio.bbshell.shared`
+(added 2026-12-02). Such a device is one that installed the spike, paired, and never ran a
+build from 2026-12-02 on, or whose earlier migration did not finish; a device whose migration
+ran under 0.1.0 has nothing left to move. On it, bb shell's launch catches the error into its
+launch alert, and because neither re-pairing nor Forget touches the old service, the alert would
+come back at every cold launch. Before bb shell moves its pin, it should:
+
+- catch `KeychainMigrationConflict` on its own, apart from other Keychain failures (which it
+  should keep retrying), and keep loading its current pairings either way;
+- add a hosted test that seeds the old item explicitly in the app-ID group (its fixture today
+  inserts with no group, which under today's entitlements lands in the shared group and only
+  exercises the move);
+- explain it once, with the acknowledgement persisted, and offer to pair again; or, to keep the
+  old pairing, move that one known item itself: read it from the app-ID group by its persistent
+  reference, check the shared group has nothing for that handle, save, read the saved item back,
+  and then delete only the original reference.
 
 ## Tests
 

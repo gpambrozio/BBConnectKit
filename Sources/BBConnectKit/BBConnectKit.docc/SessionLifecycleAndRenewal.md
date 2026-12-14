@@ -35,6 +35,8 @@ func keepSession(for pairing: Pairing, in webView: WKWebView) async throws {
     while !Task.isCancelled {
         let mintedAt = Date()
         let minted = try await ConnectSession.mint(pairing: pairing)
+        // Cancelled while the mint was out: install nothing.
+        try Task.checkCancellation()
         if let cookie = minted.cookie(mintedAt: mintedAt) {
             await webView.configuration.websiteDataStore.httpCookieStore.setCookie(cookie)
         }
@@ -44,6 +46,12 @@ func keepSession(for pairing: Pairing, in webView: WKWebView) async throws {
     }
 }
 ```
+
+Keep the `Task` that runs this for each pairing. When the pairing is
+forgotten or replaced, cancel it and wait for it to end *before* clearing
+the web view's data (<doc:PairingWithBBConnect#Forget-a-pairing>): the task
+holds the pairing and the web view, and a mint it still has out would
+otherwise install a session in a store that was just emptied.
 
 ``ConnectSession/Minted/expiry(mintedAt:)`` is the relay's `expiresAt`, or
 ``ConnectSession/fallbackLifetime`` (one hour, the shortest any relay has
@@ -142,6 +150,13 @@ sign-in back to the store — or over a newer sign-in to the same origin.
 await client.forget()
 try store.delete(origin: origin)
 ```
+
+If a web view was open on that sign-in, also cancel the task that renews its
+browser session and wait for it to end, then remove the web view's data. A
+client that is forgotten mints nothing more and drops a mint that comes back
+late, so no new cookie is installed, but the last one stays in the web
+view's store until it is removed or its hour is up; ``DeviceAccessClient/signOut()``
+has bb revoke it at once.
 
 ### Clocks
 

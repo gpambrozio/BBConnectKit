@@ -103,7 +103,11 @@ session cookie built for a web view says `SameSite=Lax`, as the relay's own does
   `storage` names a custom store's error by type and code. Tests that compared any of them with
   a transport error's text, a payload's text or a store error's text need the new values.
 - **A custom `DeviceAccessStore` whose error text you showed.** `storageProblem` no longer
-  repeats it. Log or show the error where your store throws it.
+  repeats it, and your own code should not either: a database's or a coder's error can quote
+  the sign-in it rejected, token and key. Have the store throw an error that names the
+  operation that failed and carries a code (an enum with one case per failure, or a
+  `CustomNSError` with an `errorCode`), and log and show that name and code. The code is what
+  `storageProblem` shows next to the error's type.
 
 ## 0.2.0 (2026-12-13)
 

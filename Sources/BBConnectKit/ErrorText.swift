@@ -12,7 +12,8 @@ import Foundation
 /// send yourself through an ``HTTPClient`` throws the transport's own error
 /// (a `URLError` from ``URLSessionHTTPClient``), and a store of your own
 /// throws yours, so a `catch` for `MessageError` alone misses them.
-/// ``errorText(_:)`` gives a sentence for any error.
+/// ``errorText(_:)`` gives a sentence for any error, in that error's own
+/// words.
 ///
 /// `MessageError` refines `LocalizedError`, and ``message`` is its
 /// `errorDescription`, so `error.localizedDescription` is the same sentence.
@@ -29,7 +30,13 @@ public extension MessageError {
     var errorDescription: String? { message }
 }
 
-/// The sentence to show for any thrown value.
+/// The sentence to show for any thrown value, in that value's own words.
+///
+/// Use it for errors whose words you trust: the kit's, the system's, your
+/// own. An error from code that was handed a secret can quote it: a
+/// transport of your own was given the request, and a store the pairing or
+/// the sign-in. Show such an error by a name and a code you choose, not by
+/// its text.
 ///
 /// A ``MessageError``'s ``MessageError/message``; a Cocoa, POSIX or URL
 /// loading error's `localizedDescription`; and `String(describing:)` for

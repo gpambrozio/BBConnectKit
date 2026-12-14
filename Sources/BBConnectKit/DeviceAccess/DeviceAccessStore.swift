@@ -31,8 +31,17 @@ public struct StoredDeviceAccesses: Equatable, Sendable {
 /// throws is not trusted with words: when a client's renewal is not kept,
 /// ``DeviceAccessError/storage(_:)`` and
 /// ``DeviceAccessClient/storageProblem`` name your error by its type (or a
-/// system error domain) and its code only. Log the error's own text where
-/// you throw it, if you need it.
+/// system error domain) and its code only.
+///
+/// Treat such an error the same way in your own code: do not log or show
+/// its text, or the text of the database or coder error underneath it,
+/// which can quote the row it rejected, with the token and, for a software
+/// key, the private key. Have your store throw an error of its own that
+/// says which operation failed and carries a code, as
+/// ``KeychainDeviceAccessStoreError/status(_:operation:)`` does, and log
+/// that. The code shown in ``DeviceAccessClient/storageProblem`` is your
+/// error's `errorCode` when it conforms to `CustomNSError`; for an enum
+/// without one, it is the index of the case.
 public protocol DeviceAccessStore: Sendable {
     /// Every stored sign-in, and the origin of every item that could not be read.
     func loadAll() throws -> StoredDeviceAccesses

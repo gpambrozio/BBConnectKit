@@ -340,8 +340,16 @@ struct DeviceAccessClientTests {
         #expect(renewed.accessToken == Self.renewedToken)
     }
 
+    /// A store's error as the documentation recommends one: the operation
+    /// that failed and a code, and nothing of what was being stored.
+    struct CodedStoreError: CustomNSError {
+        let operation: String
+        let errorCode: Int
+    }
+
     @Test("each kind of custom store error is named by its type and code")
     func storeFailureNames() {
+        #expect(storeFailureText(CodedStoreError(operation: "save", errorCode: 19)) == "the store failed (CodedStoreError, code 19).")
         #expect(storeFailureText(EchoingDeviceAccessStore.EchoedMessage(message: "x")) == "the store failed (EchoedMessage, code 1).")
         #expect(storeFailureText(NSError(domain: "SQLite", code: 19, userInfo: [NSLocalizedDescriptionKey: "x"])) == "the store failed (NSError, code 19).")
         // A system domain is named: the code means nothing without it.

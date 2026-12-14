@@ -68,21 +68,28 @@ Two outcomes leave it unknown whether the code was spent:
 - ``ConnectPairingError/unreadableAnswer``: getbb.app answered a success your
   app could not read.
 
-Trying the same code again tells you less than it seems to. A pairing means
-the first try never arrived. ``ConnectPairingError/alreadyUsed`` means only
-that the code has been spent. It does not say who spent it: the first try,
-or anyone else who had the code. Nor does it say that a device was paired:
-getbb.app spends a code before it adds the device, so a spent code can have
-no device behind it.
+Trying the same code again tells you less than it seems to:
 
-The dashboard is what settles it. After either outcome, and after an
-``ConnectPairingError/alreadyUsed`` that follows one, ask the person to look
-at getbb.app/dashboard for a new device with the name you passed as
-`deviceName`. If one is listed, your app never got its credential: it is
-harmless, but it takes a machine slot until they remove it there. Either way
-they need a new code to pair. The message of
-``ConnectPairingError/unreadableAnswer`` says to check the dashboard; in the
-other cases, say it yourself.
+- **It pairs.** Your app is paired, by this try. That says nothing about the
+  first one, which may never have arrived, or arrived and failed before the
+  code was spent. Either way it left no device behind, since a device is
+  only added once the code is spent, and there is nothing to clean up.
+- **``ConnectPairingError/alreadyUsed``.** The code has been spent, and that
+  is all it means. It does not say who spent it: the first try, or anyone
+  else who had the code. Nor does it say that a device was paired:
+  getbb.app spends a code before it adds the device, so a spent code can
+  have no device behind it.
+
+When the app ends up without a pairing (the retry was refused, or there was
+none), the dashboard is what settles it, and the person needs a new code to
+pair. Ask them to look at getbb.app/dashboard for a stray device: one with
+the name you passed as `deviceName`, added at the time of the failed try,
+that is not a device they use. Your app never got that device's credential.
+It is harmless, but it takes a machine slot until they remove it there. If
+they cannot tell such a device apart from the ones they use, they should
+leave the list alone: removing a device that is in use revokes it. The
+message of ``ConnectPairingError/unreadableAnswer`` says to check the
+dashboard; in the other cases, say it yourself.
 
 ### Keep it
 
@@ -221,16 +228,26 @@ case .unreadable:  break   // an answer the kit cannot read
 ```swift
 try store.delete(handle: pairing.handle)
 
-// The pairing's web view goes, then the website data it kept.
+// Stop renewing the pairing's session, and wait until that task has ended.
+// `sessionRenewal` is the Task running `keepSession(for:in:)` for it.
+sessionRenewal.cancel()
+_ = await sessionRenewal.result
+
+// Only then: the pairing's web view goes, and the website data it kept.
 webView.removeFromSuperview()
 await dataStores.removeDataStore(forHandle: pairing.handle)
 ```
 
-Deleting the stored item makes the app forget the server. Retiring the web
-view and its data store (`dataStores` is the `PairingDataStores` above)
+Deleting the stored item makes the app forget the server. The order of the
+rest matters. A task that keeps the web view's session fresh
+(<doc:SessionLifecycleAndRenewal>) holds the pairing and the web view, and a
+mint it has out when the pairing is forgotten would otherwise come back and
+install a new session cookie in the store you just cleared. So cancel that
+task and wait for it to end, and clear the data after. Retiring the web view
+and its data store (`dataStores` is the `PairingDataStores` above) then
 removes the session cookie and bb's page state, so a later pairing with the
-same handle starts clean. Do the same two steps before you save a new
-pairing over an old one with the same handle.
+same handle starts clean. Do the same before you save a new pairing over an
+old one with the same handle.
 
 Forgetting does not remove the device from the bb Connect account: the
 person does that at getbb.app/dashboard, which also revokes the credential.

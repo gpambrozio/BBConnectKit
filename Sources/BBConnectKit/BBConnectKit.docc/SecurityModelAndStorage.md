@@ -55,8 +55,18 @@ text. A request you send yourself through an ``HTTPClient``, such as one
 from ``Pairing/relayRequest(path:method:queryItems:)``, throws whatever the
 transport throws: a `URLError` from ``URLSessionHTTPClient``, which a
 `catch` for ``MessageError`` alone does not catch. And a ``PairingStore`` or
-``DeviceAccessStore`` of your own throws your own errors. ``errorText(_:)``
-gives a sentence for any of them, in that error's own words.
+``DeviceAccessStore`` of your own throws your own errors.
+
+``errorText(_:)`` gives a sentence for any of them, in that error's own
+words, and that is the catch: use it only where you trust those words. The
+system's URL loading errors do not quote the request. An error from code
+that was handed a secret can: a transport of your own was given the request,
+and a store was given the pairing or the sign-in, so a database's or a
+coder's error can contain the row it rejected, which holds the token and,
+for a software key, the private key. Do not log or show the text of such an
+error, where it is thrown or anywhere else. Give it a name and a code you
+choose, as the kit's own stores do (``KeychainDeviceAccessStoreError`` says
+which operation failed and the `OSStatus`), and log and show those.
 
 When a renewed device sign-in is not kept, the store's error is named and
 not quoted: ``KeychainDeviceAccessStoreError`` keeps its message, which

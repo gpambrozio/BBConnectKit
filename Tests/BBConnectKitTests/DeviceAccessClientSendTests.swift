@@ -294,6 +294,56 @@ struct DeviceAccessClientSendTests {
         #expect(await http.paths == ["/api/v1/threads", "/api/v1/access/token"])
     }
 
+    // The two tests above forget the client while the renewal is still
+    // finishing, so `renew()` itself refuses and the write never gets as far
+    // as an attempt. These two forget it after the renewal has returned,
+    // successfully, to whoever waited: the attempt's own check is then the
+    // only thing between a forgotten client and a signed request.
+
+    @Test("a write whose renewal has returned is not signed or sent once the client is forgotten")
+    func forgottenAfterRenewalReturned() async throws {
+        let http = ScriptedHTTPClient()
+        await http.answer("/api/v1/access/token", C.renewed)
+        await http.answer("/api/v1/threads", status: 201, "{}")
+        let (client, access) = try C.client(http)
+        let url = try DeviceAccessClient.url(origin: access.origin, path: "/api/v1/threads")
+
+        // The renewal the write waited for returns a sign-in...
+        try await client.renew()
+        // ...and the client is forgotten before the write's attempt runs.
+        await client.forget()
+        let result = await C.result { () throws(DeviceAccessError) in
+            try await client.signedAttempt("POST", url: url, body: Data("{}".utf8), contentType: "application/json").response.statusCode
+        }
+
+        #expect(result == .failure(.signedOut))
+        #expect(await http.paths == ["/api/v1/access/token"])
+    }
+
+    @Test("a retry whose renewal has returned is not signed or sent once the client is forgotten")
+    func forgottenAfterRenewalReturnedBeforeRetry() async throws {
+        let http = ScriptedHTTPClient()
+        await http.script("/api/v1/threads", .json(401, bbError("access_token_expired")), .json(201, "{}"))
+        await http.answer("/api/v1/access/token", C.renewed)
+        let (client, access) = try C.client(http)
+        let url = try DeviceAccessClient.url(origin: access.origin, path: "/api/v1/threads")
+        let body = Data("{}".utf8)
+
+        // The first attempt is refused for its token, and the renewal that
+        // follows returns a sign-in.
+        let refused = try await client.signedAttempt("POST", url: url, body: body, contentType: "application/json")
+        #expect(refused.response.statusCode == 401)
+        try await client.renew()
+        // The client is forgotten before the retry's attempt runs.
+        await client.forget()
+        let result = await C.result { () throws(DeviceAccessError) in
+            try await client.signedAttempt("POST", url: url, body: body, contentType: "application/json").response.statusCode
+        }
+
+        #expect(result == .failure(.signedOut))
+        #expect(await http.paths == ["/api/v1/threads", "/api/v1/access/token"])
+    }
+
     @Test("a renewal that succeeded hands its sign-in to no one once the client is forgotten: not to its caller, not to a later one")
     func forgottenThenRenewed() async throws {
         let http = ScriptedHTTPClient()

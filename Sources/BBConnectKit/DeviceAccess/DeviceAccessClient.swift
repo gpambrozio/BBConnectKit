@@ -465,23 +465,7 @@ public actor DeviceAccessClient {
         var renewed = false
         var freshProof = false
         while true {
-            // Checked before every attempt, not only the first: a renewal
-            // suspends, and the client can be forgotten or signed out before
-            // this request resumes. Nothing below suspends until the request
-            // is handed to the transport, so a client that is no longer
-            // active signs and sends nothing.
-            guard isActive else { throw .signedOut }
-            let token = access.accessToken
-            var request = Self.request(method, url, body: body, contentType: contentType)
-            request.setValue("DPoP \(token)", forHTTPHeaderField: "Authorization")
-            request.setValue(
-                try Self.proof(key: key, method: method, url: url, accessToken: token, now: now()),
-                forHTTPHeaderField: "DPoP"
-            )
-            let (data, response) = try await Self.send(request, http: http)
-            // Forgotten or signed out while the request was out: its answer
-            // is no one's any more.
-            guard isActive else { throw .signedOut }
+            let (token, data, response) = try await signedAttempt(method, url: url, body: body, contentType: contentType)
             guard response.statusCode == 401 else { return (data, response) }
             switch Self.errorCode(data) {
             case "access_token_expired" where !renewed, "device_credential_required" where !renewed:
@@ -498,6 +482,35 @@ public actor DeviceAccessClient {
                 return (data, response)
             }
         }
+    }
+
+    /// One attempt at a signed request: the token as it is now, a fresh
+    /// proof, one send. Returns the token the request carried with bb's
+    /// answer.
+    ///
+    /// The attempt checks for itself that the client is still active,
+    /// whatever its caller checked before: the caller has usually waited on
+    /// something (a renewal, an earlier attempt), and the client can be
+    /// forgotten or signed out by the time it gets here. Nothing between
+    /// that check and handing the request to the transport suspends, so a
+    /// client that is no longer active signs and sends nothing. Internal,
+    /// not private, so that check is tested apart from its callers' own.
+    func signedAttempt(
+        _ method: String, url: URL, body: Data?, contentType: String
+    ) async throws(DeviceAccessError) -> (token: String, data: Data, response: HTTPURLResponse) {
+        guard isActive else { throw .signedOut }
+        let token = access.accessToken
+        var request = Self.request(method, url, body: body, contentType: contentType)
+        request.setValue("DPoP \(token)", forHTTPHeaderField: "Authorization")
+        request.setValue(
+            try Self.proof(key: key, method: method, url: url, accessToken: token, now: now()),
+            forHTTPHeaderField: "DPoP"
+        )
+        let (data, response) = try await Self.send(request, http: http)
+        // Forgotten or signed out while the request was out: its answer is
+        // no one's any more.
+        guard isActive else { throw .signedOut }
+        return (token, data, response)
     }
 
     /// A renewal on the way to a request. One the store didn't keep still

@@ -31,9 +31,10 @@ public enum DeviceAccessError: MessageError, Equatable, Sendable {
     case unreadableAnswer(String)
     /// The device key could not be made, restored or used.
     case key(String)
-    /// The Keychain did not keep a renewed sign-in. The renewal itself
-    /// worked: the sign-in in memory is current, and the stored one can
-    /// still be renewed, since bb renews from an older token.
+    /// The store did not keep a renewed sign-in. The renewal itself worked:
+    /// the sign-in in memory is current, and the stored one can still be
+    /// renewed, since bb renews from an older token
+    /// (``DeviceAccessClient/storageProblem``).
     case storage(String)
     /// Something given to the call is unusable (an empty code, a label over
     /// 80 characters, a URL that is not an origin). The detail says which.

@@ -114,25 +114,63 @@ struct DeviceAccessTests {
         #expect(access.isIdleRenewalDue(now: DeviceFixtures.now.addingTimeInterval(-1)))
     }
 
-    // MARK: - The label (Q7)
+    // MARK: - The label
 
-    @Test("the label is the device's name and bb shell")
+    private static func label(_ deviceName: String) -> String {
+        DeviceAccess.label(deviceName: deviceName, appName: "bb shell")
+    }
+
+    @Test("the label is the device's name and the app's")
     func label() {
-        #expect(DeviceAccess.label(deviceName: "Gustavo's iPhone Duo") == "Gustavo's iPhone Duo · bb shell")
-        #expect(DeviceAccess.label(deviceName: "  Duo \n") == "Duo · bb shell")
-        #expect(DeviceAccess.label(deviceName: "") == "bb shell")
-        #expect(DeviceAccess.label(deviceName: "\u{7}") == "bb shell")
+        #expect(Self.label("Gustavo's iPhone Duo") == "Gustavo's iPhone Duo · bb shell")
+        #expect(Self.label("  Duo \n") == "Duo · bb shell")
+        #expect(Self.label("") == "bb shell")
+        #expect(Self.label("\u{7}") == "bb shell")
     }
 
     @Test("a long name is cut to fit bb's 80, counted as JavaScript does, never inside a character")
     func longLabel() {
-        let label = DeviceAccess.label(deviceName: String(repeating: "👨‍👩‍👧", count: 20))
+        let label = Self.label(String(repeating: "👨‍👩‍👧", count: 20))
         #expect(label.utf16.count <= 80)
         #expect(label.hasSuffix(" · bb shell"))
         #expect(DeviceAccess.isLabel(label))
         #expect(label.dropLast(" · bb shell".count).allSatisfy { $0 == "👨‍👩‍👧" })
-        let ascii = DeviceAccess.label(deviceName: String(repeating: "a", count: 200))
+        let ascii = Self.label(String(repeating: "a", count: 200))
         #expect(ascii.utf16.count == 80)
+    }
+
+    @Test("the label names whichever app asks, and is always one redeem accepts")
+    func labelNamesTheApp() {
+        #expect(DeviceAccess.label(deviceName: "Ana's iPhone", appName: "MyApp") == "Ana's iPhone · MyApp")
+        #expect(DeviceAccess.label(deviceName: "", appName: " MyApp\n") == "MyApp")
+        #expect(DeviceAccess.label(deviceName: " Studio ", appName: "") == "Studio")
+        #expect(DeviceAccess.label(deviceName: "Stu\u{7}dio", appName: "My\u{0}App") == "Studio · MyApp")
+        #expect(DeviceAccess.label(deviceName: " ", appName: "\n").isEmpty)
+        // An app name that leaves no room for a device name stands alone, cut to 80.
+        let long = String(repeating: "A", count: 100)
+        #expect(DeviceAccess.label(deviceName: "Duo", appName: long) == String(repeating: "A", count: 80))
+        #expect(DeviceAccess.label(deviceName: "Duo", appName: String(repeating: "A", count: 78)) == String(repeating: "A", count: 78))
+        for (device, app) in [("Ana's iPhone", "MyApp"), ("", "MyApp"), ("Studio", ""), (String(repeating: "é", count: 300), "MyApp"), ("Duo", long)] {
+            #expect(DeviceAccess.isLabel(DeviceAccess.label(deviceName: device, appName: app)))
+        }
+    }
+
+    @available(*, deprecated)
+    @Test("the deprecated label still names bb shell")
+    func deprecatedLabel() {
+        #expect(DeviceAccess.label(deviceName: "Duo") == "Duo · bb shell")
+        #expect(DeviceAccess.label(deviceName: "") == "bb shell")
+    }
+
+    @Test("a session needs sign-in only when the server requires it and the caller is out")
+    func needsSignIn() {
+        func session(authenticated: Bool, requireSignIn: Bool) -> AccessSession {
+            AccessSession(authenticated: authenticated, via: nil, credentialId: nil, problem: nil, requireSignIn: requireSignIn)
+        }
+        #expect(session(authenticated: false, requireSignIn: true).needsSignIn)
+        #expect(!session(authenticated: true, requireSignIn: true).needsSignIn)
+        #expect(!session(authenticated: true, requireSignIn: false).needsSignIn)
+        #expect(!session(authenticated: false, requireSignIn: false).needsSignIn)
     }
 }
 

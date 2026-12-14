@@ -49,6 +49,8 @@ struct KeychainPairingStoreTests {
         #expect(try store.loadAll().pairings == [mini, studio])
         #expect(try store.handles().sorted() == ["mini", "studio"])
         #expect(try store.load(handle: "studio") == studio)
+        #expect(try store.load(handle: "Studio") == studio)
+        #expect(try store.load(handle: "nowhere") == nil)
 
         let newMini = try Pairing(
             serverURL: mini.serverURL, handle: "mini", machineId: "m-mini-2", credential: "cred-test-mini-2"
@@ -142,6 +144,31 @@ struct KeychainPairingStoreTests {
             service: service, account: "mini"
         )
         #expect(try store.loadAll().pairings == [try Self.pairing("mini")])
+    }
+
+    @Test("one pairing is loaded by its handle, whatever its neighbours hold", .enabled(if: KeychainAvailability.usable))
+    func keychainLoadsOneHandle() throws {
+        let service = Self.testService()
+        let store = KeychainPairingStore(service: service)
+        defer { Self.clean(service) }
+        try store.save(Self.pairing("studio"))
+        try Self.plant(#"{"credential":"cred-test-garbled""#, service: service, account: "mini")
+        try Self.plant(
+            #"{"serverURL":"https://air.getbb.app","handle":"air","machineId":"m-air","credential":"cred-test-air"}"#,
+            service: service, account: "Air"
+        )
+        try Self.plant(
+            #"{"serverURL":"https://mini.getbb.app","handle":"mini","machineId":"m-mini","credential":"cred-test-mini"}"#,
+            service: service, account: "other"
+        )
+        #expect(try store.load(handle: "studio") == Self.pairing("studio"))
+        // An account in another case is the same handle, as `loadAll` reads it.
+        #expect(try store.load(handle: "air") == Self.pairing("air"))
+        #expect(try store.loadAll().pairings.map(\.handle) == ["air", "studio"])
+        // Unreadable, stored under another handle's account, or not there: nil, never an error.
+        #expect(try store.load(handle: "mini") == nil)
+        #expect(try store.load(handle: "other") == nil)
+        #expect(try store.load(handle: "nowhere") == nil)
     }
 
     @Test("an item naming a server outside getbb.app is unreadable, not trusted", .enabled(if: KeychainAvailability.usable))

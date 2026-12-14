@@ -159,6 +159,49 @@ struct ConnectSessionTests {
         #expect(minted == ConnectSession.Minted(value: "v1", expiresAt: nil))
     }
 
+    // MARK: - Using a minted session
+
+    @Test("a session expires when the relay says, or an hour after it was minted when it does not")
+    func expiry() {
+        let mintedAt = Date(timeIntervalSince1970: 1_759_000_000)
+        let named = Date(timeIntervalSince1970: 1_759_900_000)
+        #expect(ConnectSession.Minted(value: "v1", expiresAt: named).expiry(mintedAt: mintedAt) == named)
+        #expect(ConnectSession.Minted(value: "v1", expiresAt: nil).expiry(mintedAt: mintedAt) == mintedAt.addingTimeInterval(3600))
+    }
+
+    @Test("the Cookie header is the one dialHeaders sends")
+    func cookieHeader() async throws {
+        let http = FakeHTTPClient()
+        await http.respond(Self.path, body: Self.answer())
+        let pairing = try Self.pairing()
+        let minted = try await ConnectSession.mint(pairing: pairing, http: http)
+        let header = minted.cookieHeader
+        #expect(header == "\(Self.name)=\(Self.value)")
+        let dialled = try await ConnectSession.dialHeaders(pairing: pairing, http: http)
+        #expect(dialled == ["Cookie": header])
+    }
+
+    @Test("the web view's cookie is the relay's: its name and domain, Secure, HttpOnly, expiring with the session")
+    func webViewCookie() throws {
+        let mintedAt = Date(timeIntervalSince1970: 1_759_000_000)
+        let named = Date(timeIntervalSince1970: 1_759_900_000)
+        let cookie = try #require(ConnectSession.Minted(value: Self.value, expiresAt: named).cookie(mintedAt: mintedAt))
+        #expect(cookie.name == "__Secure-bb-connect.desktop_session")
+        let value = cookie.value
+        #expect(value == Self.value)
+        #expect(cookie.domain == ".getbb.app")
+        #expect(cookie.path == "/")
+        #expect(cookie.isSecure)
+        #expect(cookie.isHTTPOnly)
+        #expect(cookie.expiresDate == named)
+
+        let assumed = try #require(ConnectSession.Minted(value: "v1", expiresAt: nil).cookie(mintedAt: mintedAt))
+        #expect(assumed.expiresDate == mintedAt.addingTimeInterval(ConnectSession.fallbackLifetime))
+        // Sent to any server under getbb.app, over https only.
+        let sent = HTTPCookie.requestHeaderFields(with: [assumed])
+        #expect(sent == ["Cookie": "__Secure-bb-connect.desktop_session=v1"])
+    }
+
     @Test("a minted session never shows its value")
     func mintedIsRedacted() {
         let minted = ConnectSession.Minted(value: "secret-LEAK", expiresAt: nil)

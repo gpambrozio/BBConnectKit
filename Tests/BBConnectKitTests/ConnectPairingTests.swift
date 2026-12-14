@@ -238,7 +238,7 @@ struct ConnectPairingTests {
             _ = try await ConnectPairing.redeem(code: "ABCD-1234", http: FailingHTTPClient(error: failure))
             Issue.record("redeem succeeded without an answer")
         } catch {
-            #expect(error as? ConnectPairingError == .unreachable(errorText(failure)))
+            #expect(error == .unreachable(errorText(failure)))
         }
     }
 

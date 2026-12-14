@@ -1,13 +1,18 @@
 import Foundation
 import Security
 
-/// What a store holds: every device sign-in it could read, sorted by origin,
-/// and the account of every item it could not. An unreadable item never
-/// hides the others; it is named so the app can offer to forget it.
+/// What a ``DeviceAccessStore`` holds: every device sign-in it could read,
+/// sorted by origin, and the account of every item it could not. An
+/// unreadable item never hides the others; it is named so the app can offer
+/// to forget it.
 public struct StoredDeviceAccesses: Equatable, Sendable {
+    /// Every sign-in that could be read, sorted by origin.
     public var accesses: [DeviceAccess]
+    /// The origin of every stored item that does not read as a sign-in for
+    /// that origin, sorted.
     public var unreadableOrigins: [String]
 
+    /// What a store holds; empty by default.
     public init(accesses: [DeviceAccess] = [], unreadableOrigins: [String] = []) {
         self.accesses = accesses
         self.unreadableOrigins = unreadableOrigins
@@ -15,8 +20,14 @@ public struct StoredDeviceAccesses: Equatable, Sendable {
 }
 
 /// Where device sign-ins are kept between launches: one per origin.
-/// Injected, so everything above it is tested without the Keychain.
+///
+/// ``KeychainDeviceAccessStore`` is the one to use in an app. The protocol
+/// is the seam for everything above it: conform an in-memory type to test
+/// without the Keychain. A ``DeviceAccessClient`` writes every renewed
+/// sign-in to the store it was given. Methods are synchronous and may block
+/// on the Keychain.
 public protocol DeviceAccessStore: Sendable {
+    /// Every stored sign-in, and the origin of every item that could not be read.
     func loadAll() throws -> StoredDeviceAccesses
     /// The sign-in stored for `origin`, or nil. An unreadable item reads as nil.
     func load(origin: String) throws -> DeviceAccess?
@@ -32,7 +43,8 @@ public protocol DeviceAccessStore: Sendable {
 /// name the `OSStatus` and never an item's data, which holds the key and the
 /// token.
 public enum KeychainDeviceAccessStoreError: MessageError, Equatable, Sendable {
-    case status(OSStatus, operation: KeychainPairingStoreError.Operation)
+    /// The Keychain refused: its `OSStatus`, and what was being done.
+    case status(OSStatus, operation: KeychainOperation)
     /// The sign-in could not be encoded to be stored.
     case unencodable
 
@@ -47,23 +59,37 @@ public enum KeychainDeviceAccessStoreError: MessageError, Equatable, Sendable {
     }
 }
 
-/// Device sign-ins as generic-password items, one per origin: the service is
-/// the app's (bb shell: `com.gpambrozio.bbshell.devices`), the account is the
-/// origin (`scheme://host[:port]`, so bb shell's host id is `direct:` +
-/// account), and the data is the JSON-encoded `DeviceAccess`. Items are
-/// `AfterFirstUnlockThisDeviceOnly`: never synced, never restored to another
-/// device. Where they live, with or without an access group, is
-/// `KeychainItems`'s.
+/// Device sign-ins in the Keychain: generic-password items, one per origin.
+/// The service is the app's, the account is the origin
+/// (`scheme://host[:port]`), and the data is the JSON-encoded
+/// ``DeviceAccess``: the device key (a Secure Enclave blob, or a software
+/// key's scalar) and the access token.
 ///
-/// A loaded item is decoded through `DeviceAccess`'s validating decoder and
-/// must name the origin it is stored under, so an item naming another server
-/// is reported as unreadable, never trusted: its token and proofs would be
-/// sent to whatever origin it names.
+/// Items are `AfterFirstUnlockThisDeviceOnly`: never synced, never restored
+/// to another device, readable in the background once the device has been
+/// unlocked. Where they live, with or without an access group, is as
+/// ``KeychainPairingStore`` describes.
+///
+/// A loaded item is decoded through ``DeviceAccess``'s validating decoder
+/// and must name the origin it is stored under, so an item naming another
+/// server is reported as unreadable, never trusted: its token and proofs
+/// would be sent to whatever origin it names.
 public struct KeychainDeviceAccessStore: DeviceAccessStore {
+    /// The generic-password service every item is kept under. Use one that
+    /// is your app's own, such as `<bundle id>.devices`, and not the one
+    /// its pairings use.
     public let service: String
+    /// The Keychain access group, or nil for the app's default.
     public let accessGroup: String?
     private let items: KeychainItems
 
+    /// A store over the items of `service`. Making one touches nothing.
+    ///
+    /// - Parameters:
+    ///   - service: The generic-password service, your app's own.
+    ///   - accessGroup: A Keychain access group from the app's
+    ///     `keychain-access-groups` entitlement, with its team prefix; nil
+    ///     for the app's default group.
     public init(service: String, accessGroup: String? = nil) {
         self.service = service
         self.accessGroup = accessGroup
@@ -105,6 +131,8 @@ public struct KeychainDeviceAccessStore: DeviceAccessStore {
         return .access(access)
     }
 
+    /// Stores `access` under its origin, replacing any item already there:
+    /// the old item is deleted and a new one added, never updated in place.
     public func save(_ access: DeviceAccess) throws {
         guard let data = try? JSONEncoder().encode(access) else { throw KeychainDeviceAccessStoreError.unencodable }
         try keychain { () throws(KeychainStatus) in
@@ -120,7 +148,7 @@ public struct KeychainDeviceAccessStore: DeviceAccessStore {
         do {
             return try call()
         } catch {
-            throw .status(error.status, operation: KeychainPairingStoreError.Operation(error.operation))
+            throw .status(error.status, operation: error.operation)
         }
     }
 }

@@ -61,7 +61,7 @@ struct LiveDeviceAccessTests {
 
         // Redeem with this Mac's default key (the Secure Enclave where there is one).
         let access = try await DeviceAccessClient.redeem(
-            code: code, origin: origin, label: DeviceAccess.label(deviceName: "BBConnectKit live test"), http: http
+            code: code, origin: origin, label: DeviceAccess.label(deviceName: "live test", appName: "BBConnectKit"), http: http
         )
         #expect(access.key.kind == (SecureEnclave.isAvailable ? .secureEnclave : .software))
         #expect(!access.secureOnly)

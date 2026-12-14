@@ -4,20 +4,13 @@ import Security
 /// Why the Keychain did not keep or give back a pairing. Messages name the
 /// `OSStatus` and never an item's data, which holds the credential.
 public enum KeychainPairingStoreError: MessageError, Equatable, Sendable {
-    public enum Operation: String, Sendable {
-        case load = "read"
-        case save
-        case delete = "remove"
+    /// What the store was doing (``KeychainOperation``, under the name it
+    /// had when it was nested here).
+    public typealias Operation = KeychainOperation
 
-        init(_ operation: KeychainStatus.Operation) {
-            switch operation {
-            case .load: self = .load
-            case .save: self = .save
-            case .delete: self = .delete
-            }
-        }
-    }
-
+    /// The Keychain refused: its `OSStatus`, and what was being done. On
+    /// iOS, `errSecMissingEntitlement` (-34018) means the access group is
+    /// not in the app's `keychain-access-groups` entitlement.
     case status(OSStatus, operation: Operation)
     /// The pairing could not be encoded to be stored.
     case unencodable
@@ -33,24 +26,69 @@ public enum KeychainPairingStoreError: MessageError, Equatable, Sendable {
     }
 }
 
-/// Pairings as generic-password items, one per handle: the service is the
-/// app's, the account is the handle, and the data is the JSON-encoded
-/// `Pairing`. Where items live, with or without an access group, is
-/// `KeychainItems`'s.
+/// Pairings in the Keychain: generic-password items, one per handle. The
+/// service is the app's, the account is the handle, and the data is the
+/// JSON-encoded ``Pairing``.
 ///
-/// A loaded item is decoded through `Pairing`'s validating decoder and must
-/// name the handle it is stored under, so an item naming a server outside
-/// getbb.app, or another handle, is reported as unreadable, never trusted:
-/// the credential it holds is sent to whatever server it names.
+/// ```swift
+/// let store = KeychainPairingStore(service: "com.example.myapp.pairings")
+/// try store.save(pairing)
+/// let stored = try store.loadAll()   // .pairings, .unreadableHandles
+/// ```
+///
+/// **Where items live.** With an `accessGroup`, items are written to and
+/// read from that group in the data protection keychain, so an app and its
+/// extensions (or two apps of one team) can share them; the group must be in
+/// the app's `keychain-access-groups` entitlement, with its team prefix.
+/// Without one, items go to the app's default group: on iOS that is the data
+/// protection keychain too; on macOS it is the login (file-based) keychain,
+/// which an unsigned build can use. `AfterFirstUnlockThisDeviceOnly` is
+/// always requested, so items are never synced and never restored to
+/// another device; the file-based keychain ignores that attribute (an item
+/// there is not synced either, but Migration Assistant carries it to a new
+/// Mac).
+///
+/// **What is trusted.** A loaded item is decoded through ``Pairing``'s
+/// validating decoder and must name the handle it is stored under, so an
+/// item naming a server outside getbb.app, or another handle, is reported as
+/// unreadable, never trusted: the credential it holds is sent to whatever
+/// server it names. An item is replaced by deleting and adding, never
+/// updated in place, so it never inherits another item's access list.
 public struct KeychainPairingStore: PairingStore {
+    /// The generic-password service every item is kept under. Use one that
+    /// is your app's own, such as `<bundle id>.pairings`.
     public let service: String
+    /// The Keychain access group, or nil for the app's default.
     public let accessGroup: String?
     private let items: KeychainItems
 
+    /// A store over the items of `service`. Making one touches nothing.
+    ///
+    /// - Parameters:
+    ///   - service: The generic-password service, your app's own.
+    ///   - accessGroup: A Keychain access group from the app's
+    ///     `keychain-access-groups` entitlement, with its team prefix, to
+    ///     share items between an app and its extensions; nil for the app's
+    ///     default group.
     public init(service: String, accessGroup: String? = nil) {
         self.service = service
         self.accessGroup = accessGroup
         items = KeychainItems(service: service, accessGroup: accessGroup)
+    }
+
+    /// The pairing stored under `handle` (compared without case), or nil
+    /// when there is none or the item does not read as a pairing for that
+    /// handle. Only that item's data is read: the others are listed by
+    /// their attributes alone.
+    public func load(handle: String) throws -> Pairing? {
+        let wanted = handle.lowercased()
+        let accounts = try keychain { () throws(KeychainStatus) in try items.accounts() }
+        guard let account = accounts.first(where: { $0.lowercased() == wanted }),
+              let data = try keychain({ () throws(KeychainStatus) in try items.data(account: account) })
+        else { return nil }
+        // The decoder's own error is dropped: it can quote the data.
+        guard let pairing = try? JSONDecoder().decode(Pairing.self, from: data), pairing.handle == wanted else { return nil }
+        return pairing
     }
 
     public func loadAll() throws -> StoredPairings {
@@ -71,8 +109,10 @@ public struct KeychainPairingStore: PairingStore {
         return stored
     }
 
-    /// Replaces any item for `pairing.handle` (`KeychainItems.replace`: never
-    /// updated in place).
+    /// Stores `pairing` under its handle, replacing any item already there:
+    /// the old item is deleted and a new one added, never updated in place.
+    /// If the second add fails no item is left for that handle, which the
+    /// thrown error names.
     public func save(_ pairing: Pairing) throws {
         guard let data = try? JSONEncoder().encode(pairing) else {
             throw KeychainPairingStoreError.unencodable
@@ -98,14 +138,14 @@ public struct KeychainPairingStore: PairingStore {
         do {
             return try call()
         } catch {
-            throw .status(error.status, operation: KeychainPairingStoreError.Operation(error.operation))
+            throw .status(error.status, operation: error.operation)
         }
     }
 
-    /// Moves a pairing kept the old way, as an item of `service` under the
-    /// fixed account `account` (bb shell's spike and bb-menubar both used
-    /// `"pairing"`), into this store under its handle, then deletes the old
-    /// item. Returns the pairing the old account holds: the one moved, or one
+    /// Moves a pairing kept the old way, as one item of `service` under a
+    /// fixed account, into this store under its handle, then deletes the old
+    /// item. For an app that used to keep a single pairing and now keeps one
+    /// per handle; an app that always used this store never needs it. Returns the pairing the old account holds: the one moved, or one
     /// left where it is (below); nil when there is none or it does not read
     /// as a pairing. Running it again finds nothing more to do.
     ///
@@ -124,13 +164,19 @@ public struct KeychainPairingStore: PairingStore {
     /// Each old item is found, read and deleted through its persistent
     /// reference, so no other item is touched.
     ///
-    /// The old item may be where this store keeps its own: the same service.
-    /// bb-menubar moves from its fixed account to one per handle within its
+    /// The old item may be where this store keeps its own: the same service,
+    /// for an app moving from a fixed account to one per handle within its
     /// own service. There an item under `account` that names `account` as
     /// its handle is already this store's item for that server, and one that
     /// does not read as a pairing may be too; either stays, as `loadAll` reads
     /// it. Anywhere else an old item that does not read as a pairing is
     /// deleted: it could never be used, and pairing again replaces it.
+    ///
+    /// - Parameters:
+    ///   - legacyService: The service the old item is under.
+    ///   - account: The old item's fixed account, `"pairing"` by default.
+    /// - Throws: ``KeychainMigrationConflict`` when the old items cannot be
+    ///   moved without guessing, or ``KeychainPairingStoreError``.
     @discardableResult
     public func migrateSingleAccountItem(service legacyService: String, account: String = "pairing") throws -> Pairing? {
         let found = try keychain({ () throws(KeychainStatus) in try KeychainItems.found(service: legacyService, account: account) })
@@ -206,11 +252,12 @@ public struct KeychainPairingStore: PairingStore {
 }
 
 /// The items kept the old way cannot be moved without guessing, so
-/// `migrateSingleAccountItem` left every one where it is. Names the groups,
-/// never an item's data. Pairing again does not remove the old items, and
-/// the migration finds them again at every call: deleting them, or not asking
-/// again, is the app's call.
+/// ``KeychainPairingStore/migrateSingleAccountItem(service:account:)`` left
+/// every one where it is. Names the groups, never an item's data. Pairing
+/// again does not remove the old items, and the migration finds them again
+/// at every call: deleting them, or not asking again, is the app's call.
 public struct KeychainMigrationConflict: MessageError, Equatable, Sendable {
+    /// Why the old items could not be moved.
     public enum Reason: Equatable, Sendable {
         /// An old item is in another access group than the store writes to.
         case otherGroup
@@ -218,12 +265,15 @@ public struct KeychainMigrationConflict: MessageError, Equatable, Sendable {
         case several
     }
 
+    /// The service the old items are under.
     public let service: String
+    /// The old items' fixed account.
     public let account: String
     /// The access group of each old item found; nil for an item with none.
     public let groups: [String?]
     /// The group the store writes to; nil when it names none.
     public let destination: String?
+    /// Why the old items could not be moved.
     public let reason: Reason
 
     public var message: String {

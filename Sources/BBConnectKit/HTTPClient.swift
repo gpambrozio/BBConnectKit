@@ -1,40 +1,59 @@
 import Foundation
 
-/// One HTTP round trip, injected so callers are tested against a table of
-/// answers instead of the live relay.
+/// One HTTP round trip.
+///
+/// Everything in BBConnectKit that talks to getbb.app or to a bb server takes
+/// an `HTTPClient`, so an app can hand in its own transport and tests can
+/// answer from a table instead of the network.
+///
+/// A conforming client **must not follow redirects**: the requests it is
+/// given carry credentials (a pairing's machine credential, a device's
+/// access token and proof), and a followed redirect would carry them to
+/// whatever host the `Location` names. Hand the 3xx back as the answer;
+/// every caller here treats it as a refusal. It should not store or send
+/// cookies either. ``URLSessionHTTPClient`` does both.
 public protocol HTTPClient: Sendable {
+    /// Sends `request` and returns the answer's body and head, whatever its
+    /// status. Throws only when no answer arrived.
     func send(_ request: URLRequest) async throws -> (Data, HTTPURLResponse)
 }
 
-/// The production client. Ephemeral, so nothing about bb is written to disk,
-/// and never answered from a cache: every fetch is a re-read after bb said
-/// something changed. bb is on loopback, so a request that takes 10 s is a
-/// hung server, not a slow network.
+/// The `URLSession` client BBConnectKit uses by default.
 ///
-/// The request timeout only bounds the wait between bytes, so a server that
-/// trickles its answer could hold one request open indefinitely. The
-/// resource timeout bounds each request as a whole at 30 s.
+/// - **Ephemeral**: nothing is written to disk, and no answer comes from a
+///   cache.
+/// - **No cookies**: none are stored and none are sent, so every request
+///   carries exactly the headers its caller set.
+/// - **No redirects**: a 3xx is handed back as the answer, never followed
+///   (see ``HTTPClient``).
+/// - **Bounded**: 10 s between bytes and 30 s for a request as a whole, so a
+///   server that trickles its answer cannot hold a request open.
 ///
-/// Cookies are neither stored nor sent: every request carries exactly the
-/// headers its caller set.
-///
-/// Redirects are never followed. bb's API does not redirect, and a followed
-/// redirect carries the request's headers — a remote bb's
-/// `x-bb-connect-machine` credential among them — to whatever host the
-/// `Location` names. A 3xx is handed back as the answer instead, and each
-/// caller classifies it like any other refusal.
+/// ``shared`` is the one every call in the kit defaults to. Make your own
+/// with ``init(configuration:)`` to change the timeouts or the proxy
+/// settings; start from ``defaultConfiguration()`` to keep the rest.
 public struct URLSessionHTTPClient: HTTPClient {
-    private let session: URLSession
+    /// The client every call in BBConnectKit uses unless given another.
+    public static let shared = URLSessionHTTPClient()
 
+    private let box: SessionBox
+
+    /// A client with ``defaultConfiguration()``.
     public init() {
         self.init(configuration: Self.defaultConfiguration())
     }
 
-    /// Tests pass `defaultConfiguration()` with a stub `URLProtocol` added.
+    /// A client with a configuration of your own. Start from
+    /// ``defaultConfiguration()`` and change what you need: a configuration
+    /// that stores cookies or answers from a cache gives up what the default
+    /// one promises. Redirects are refused whatever the configuration.
     public init(configuration: URLSessionConfiguration) {
-        session = URLSession(configuration: configuration, delegate: RedirectRefusal(), delegateQueue: nil)
+        box = SessionBox(configuration: configuration)
     }
 
+    /// The configuration ``init()`` uses: ephemeral, no cache, no cookies
+    /// stored or sent, a 10 s request timeout and a 30 s resource timeout.
+    /// Each call returns a new object, so changing it changes no client.
     public static func defaultConfiguration() -> URLSessionConfiguration {
         let configuration = URLSessionConfiguration.ephemeral
         configuration.timeoutIntervalForRequest = 10
@@ -50,9 +69,33 @@ public struct URLSessionHTTPClient: HTTPClient {
     }
 
     public func send(_ request: URLRequest) async throws -> (Data, HTTPURLResponse) {
-        let (data, response) = try await session.data(for: request)
+        // The box, and so the session, stays alive until the answer is in.
+        let box = box
+        defer { withExtendedLifetime(box) {} }
+        let (data, response) = try await box.session.data(for: request)
         guard let http = response as? HTTPURLResponse else { throw URLError(.badServerResponse) }
         return (data, http)
+    }
+
+    /// The session's delegate, which the session keeps alive until it is
+    /// invalidated: tests watch it to see a dropped client let go.
+    var redirectRefusal: RedirectRefusal { box.delegate }
+}
+
+/// Owns a client's `URLSession`. A session keeps its delegate, and itself,
+/// alive until it is invalidated, so the last copy of a client going away
+/// invalidates it (requests already out still finish).
+private final class SessionBox: Sendable {
+    let session: URLSession
+    let delegate: RedirectRefusal
+
+    init(configuration: URLSessionConfiguration) {
+        delegate = RedirectRefusal()
+        session = URLSession(configuration: configuration, delegate: delegate, delegateQueue: nil)
+    }
+
+    deinit {
+        session.finishTasksAndInvalidate()
     }
 }
 

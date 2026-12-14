@@ -165,12 +165,19 @@ extension KeychainItems {
 
 /// A Keychain call that did not succeed, and what it was for.
 struct KeychainStatus: Error, Equatable, Sendable {
-    enum Operation: String, Sendable {
-        case load = "read"
-        case save
-        case delete = "remove"
-    }
-
     let status: OSStatus
-    let operation: Operation
+    let operation: KeychainOperation
+}
+
+/// What a Keychain store was doing when the Keychain refused: the
+/// `operation` of ``KeychainPairingStoreError/status(_:operation:)`` and
+/// ``KeychainDeviceAccessStoreError/status(_:operation:)``. The raw value is
+/// the verb the error's message uses.
+public enum KeychainOperation: String, Sendable {
+    /// Reading or listing items.
+    case load = "read"
+    /// Adding or replacing an item.
+    case save
+    /// Removing an item.
+    case delete = "remove"
 }

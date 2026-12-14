@@ -21,8 +21,8 @@ import Testing
 /// Then stop the server (by its port, after checking its cwd is `$D`) and
 /// delete `$D`. The code is read from the file and never printed; no
 /// expectation here mentions a token, a cookie or a code, so a failure
-/// cannot quote one. Each step is what the spec's live check did by hand
-/// (`firstmate/data/bb-shell-device-sign-in-spec`, section 3).
+/// cannot quote one. Each step is one that was first checked by hand
+/// against bb 0.52.0 when the device sign-in client was designed.
 @Suite(.serialized)
 struct LiveDeviceAccessTests {
     static let environment = ProcessInfo.processInfo.environment

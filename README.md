@@ -1,9 +1,18 @@
 # BBConnectKit
 
-bb Connect for Swift clients of bb: redeeming a machine code at getbb.app, minting the relay's
-desktop-session cookie, probing whether a paired server is live, and keeping pairings in the
-Keychain. And bb 0.52.0's device sign-in for servers reached directly (DPoP-bound device
-credentials). iOS 17+ and macOS 14+, Foundation, Security and CryptoKit only, no dependencies.
+[![CI](https://github.com/gpambrozio/BBConnectKit/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/gpambrozio/BBConnectKit/actions/workflows/ci.yml)
+
+A Swift package for apps that talk to [bb](https://getbb.app). It covers the two ways an app gets
+to a bb and stays signed in:
+
+- **bb Connect.** Redeem a machine code at getbb.app for a pairing, keep it in the Keychain, make
+  requests through bb's relay, mint the desktop session a web view or WebSocket needs, and tell an
+  offline server from a revoked pairing.
+- **Device sign-in** (bb 0.52.0 and later), for a bb reached directly. Redeem a pairing code for a
+  credential bound to a device key (DPoP, RFC 9449), send signed requests, and renew, mint browser
+  sessions and sign out the way bb's own app does.
+
+iOS 17+ and macOS 14+. Foundation, Security and CryptoKit only: no dependencies. MIT.
 
 > [!IMPORTANT]
 > **Unofficial.** BBConnectKit is not made by, affiliated with, or endorsed by bb's makers. It is a
@@ -11,21 +20,24 @@ credentials). iOS 17+ and macOS 14+, Foundation, Security and CryptoKit only, no
 > bb's device sign-in routes), written from bb's own sources and live behaviour. bb can change
 > those endpoints in any release, and this kit may break when it does.
 
-Taken out of bb-menubar (`BBIconPackage/Sources/BBIconCore/Connect`, `Server/HTTPClient.swift`,
-`ErrorText.swift`, and `failureText` from `Server/APIModels.swift`) at 6775bdf, same owner, so bb
-shell (iOS) and bb Icon (bb-menubar) share one copy. It lived in bb-shell-ios as a local package
-(`BBConnectKit/`) until it moved here with its history; it was AGPL-3.0 there and is MIT here
-(`LICENSE`). bb shell and bb Icon (bb-menubar) use it.
+## Requirements
 
-## Adding it as a dependency
+| | |
+| --- | --- |
+| Platforms | iOS 17 or later, macOS 14 or later |
+| Swift | 6.1 tools or later (Xcode 16.3 or later); built in Swift 6 language mode |
+| bb | Any bb with a bb Connect account for pairing through the relay; bb 0.52.0 or later for device sign-in |
 
-Releases are tagged `X.Y.Z` (the first is `0.1.0`); pin one exactly.
+## Installation
+
+Releases are tagged `X.Y.Z`. Pin one exactly: the kit follows endpoints bb does not document, so a
+new version can change behaviour your app should test before taking.
 
 In a `Package.swift`:
 
 ```swift
 dependencies: [
-    .package(url: "https://github.com/gpambrozio/BBConnectKit", exact: "0.1.0"),
+    .package(url: "https://github.com/gpambrozio/BBConnectKit", exact: "0.3.0"),
 ],
 targets: [
     .target(name: "MyApp", dependencies: [
@@ -34,107 +46,185 @@ targets: [
 ]
 ```
 
-In an Xcode project: File → Add Package Dependencies…, enter
-`https://github.com/gpambrozio/BBConnectKit`, choose Dependency Rule "Exact Version" with the release,
-and add the `BBConnectKit` library to the app target. The repository is private for now, so Xcode
-and `swift package resolve` need a GitHub account with access (Xcode → Settings → Accounts, or git
-credentials for `github.com`).
+In an Xcode project: **File → Add Package Dependencies…**, enter
+`https://github.com/gpambrozio/BBConnectKit`, choose the dependency rule **Exact Version**, and add
+the `BBConnectKit` library to your app target.
 
-To work on the kit from an app that uses it, drag a local clone of this repository into the app's
-Xcode project (or workspace): a local package with the same name overrides the remote one until it
-is removed. Commit and push the change here; once it is in a release, move the app's pin to that
-version.
+## Quick start
 
-| Type | What it does |
-| --- | --- |
-| `ConnectPairing` | `parseInput` (a bare code, bb's QR JSON, or a link with `?code=`) and `redeem` → `Pairing`, sending the device's name (trimmed, at most 128 UTF-16 units) when given (`redeem(code:deviceName:http:)`; 0.1.0's `redeem(code:http:)` sends none), and never a `kind`; a transport failure's text is scrubbed of the code |
-| `Pairing` | One pairing: `https://<handle>.getbb.app`, machine id, credential (always redacted when printed) |
-| `ConnectSession` | `mint` → `Minted(value, expiresAt)` for a web view; `dialHeaders` for a `/ws` upgrade |
-| `ConnectHealth` | `probe` → `.live`, `.offline`, `.revoked`, `.unreachable`, `.unreadable` |
-| `PairingStore` / `KeychainPairingStore` | One item per handle (account = handle), optional access group; `handles()` lists every item from attributes alone (no secret read); `migrateSingleAccountItem` moves an old single-account item, from another service or the store's own, reading and deleting that item alone by its persistent reference; only one item, and only within the store's access group (no group: macOS's file-based keychain); an old item in any other group, or more than one, is a `KeychainMigrationConflict` (`reason` `.otherGroup` or `.several`), thrown with every old item left in place, and again at every call while they remain |
-| `HTTPClient` / `URLSessionHTTPClient` | Ephemeral, cookie-less, never follows redirects |
+### Pair through bb Connect
 
-### Device sign-in (`Sources/BBConnectKit/DeviceAccess/`)
+The person makes a machine code in bb (text, a QR code, or `bb connect machine-code`) and gives it
+to your app.
 
-bb 0.52.0's `/api/v1/access/*` routes as bb's own phone app uses them (get-bb/bb desktop-v0.52.0,
-`apps/server/src/routes/access.ts`, `apps/mobile/src/lib/device-auth/`). The design is
-`firstmate/data/bb-shell-device-sign-in-spec/report.md` (the owner's planning notes, outside this
-repository) and the owner's `decisions.md` beside it.
+```swift
+import BBConnectKit
 
-| Type | What it does |
-| --- | --- |
-| `DeviceSigningKey`, `DeviceKeys` | P-256 key: `SecureEnclaveDeviceKey` where `SecureEnclave.isAvailable` (the iOS simulator and Apple-silicon Macs report one), else `SoftwareDeviceKey` |
-| `DPoP` | `proof` (ES256, `r ‖ s`), `htu` as bb normalizes it (WHATWG URL: IP literals in their short form, `[::1]`, `127.0.0.1`), `thumbprint` (RFC 7638), `accessTokenHash` (`ath`) |
-| `DeviceAccess` | One sign-in: origin, `serverId`, stored key, credential id, label, access token and expiries, `renewedAt`. Validated, redacted when printed. `label(deviceName:)` → `<name> · bb shell` |
-| `DeviceAccessStore` / `KeychainDeviceAccessStore` | One item per origin (account = `scheme://host[:port]`), `AfterFirstUnlockThisDeviceOnly`, optional access group |
-| `DeviceAccessClient` | `probe`, `redeem` and `signOutBrowserSession` (static); per sign-in: `renew` (single-flight, stores the result), `renewIfIdle` (at most daily), `mintBrowserSession`, `session`, `signOut`, `forget` |
-| `DeviceBrowserSession` | The 1-hour `bb_session_<port>` cookie for a web view (`cookie(for:)`: HttpOnly, Secure only over https) |
-| `DeviceAccessError` | bb's error codes mapped as bb's app maps them; `isSignedOut`, `isTransient` |
+let store = KeychainPairingStore(service: "com.example.myapp.pairings")
 
-Retries, as bb's app: a token with under 60 s left is renewed first; `access_token_expired`
-renews and retries once; `invalid_dpop_proof` retries once with a fresh proof, then is
-`.keyRefused` (the clock); `unauthenticated` is `.signedOut` and the client makes no more
-requests. A renewed token the store didn't keep doesn't stop the request it was for
-(`storageProblem` says so). `unauthenticated` is `.signedOut` only on a request that carried the
-device's sign-in. `signOut` (whatever bb answered) and `forget` end the client before the app
-removes the stored sign-in: it sends nothing more, and a renewal or request still out is dropped
-when it comes back, so a late renewal can't write a forgotten sign-in back. On a server that doesn't require sign-in a refused token reads as an anonymous caller,
-so the device-only routes answer `device_credential_required`: that renews (which is definitive)
-and retries once. Signing out an old in-page browser session first checks, with its cookie, that
-it isn't this device's own browser session, which would sign the device out.
+// Redeem what the person pasted or scanned: a bare code, bb's QR payload, or a link with ?code=.
+let code = try ConnectPairing.parseInput(pasted)
+let pairing = try await ConnectPairing.redeem(code: code, deviceName: "Ana's iPhone")
+try store.save(pairing)
 
-How it differs from the copy bb-menubar had before it moved here: several pairings instead of one;
-an optional access group (which uses the data protection keychain); `mint` is public and returns
-`expiresAt`; `parseInput` also reads links; messages name no app ("this device", "this app"), so an
-app whose own wording is fixed (bb Icon's design names "bb Icon") words those cases itself. bb Icon
-keeps one pairing per Mac on top of `KeychainPairingStore`, in its old service
-(`br.eng.gustavo.bb-menubar.connect`), moving the old fixed-account item with
-`migrateSingleAccountItem` before it reads.
+// Ask the paired bb something, through the relay.
+if let request = pairing.relayRequest(path: "/api/v1/threads") {
+    let (data, response) = try await URLSessionHTTPClient.shared.send(request)
+}
 
-### bb shell: before moving its pin off 0.1.0
+// A web view or a WebSocket needs a desktop session instead of the header.
+let minted = try await ConnectSession.mint(pairing: pairing)
+if let cookie = minted.cookie() { await webView.configuration.websiteDataStore.httpCookieStore.setCookie(cookie) }
 
-0.1.0 moved bb shell's spike item (service `com.gpambrozio.bbshell.connect`, account `pairing`)
-into the shared group from whatever group it was in. This version moves it only from the shared
-group, and throws `KeychainMigrationConflict` otherwise, leaving it in place. The spike
-(2026-12-01) wrote its item with no access group and had no Keychain-sharing entitlement, so on a
-device that still holds it, it is in the app-ID group, not `<team>.com.gpambrozio.bbshell.shared`
-(added 2026-12-02). Such a device is one that installed the spike, paired, and never ran a
-build from 2026-12-02 on, or whose earlier migration did not finish; a device whose migration
-ran under 0.1.0 has nothing left to move. On it, bb shell's launch catches the error into its
-launch alert, and because neither re-pairing nor Forget touches the old service, the alert would
-come back at every cold launch. Before bb shell moves its pin, it should:
-
-- catch `KeychainMigrationConflict` on its own, apart from other Keychain failures (which it
-  should keep retrying), and keep loading its current pairings either way;
-- add a hosted test that seeds the old item explicitly in the app-ID group (its fixture today
-  inserts with no group, which under today's entitlements lands in the shared group and only
-  exercises the move);
-- explain it once, with the acknowledgement persisted, and offer to pair again; or, to keep the
-  old pairing, move that one known item itself: read it from the app-ID group by its persistent
-  reference, check the shared group has nothing for that handle, save, read the saved item back,
-  and then delete only the original reference.
-
-## Tests
-
-```sh
-swift test                      # macOS, uses the login keychain
-xcodebuild -scheme BBConnectKit -destination 'platform=iOS Simulator,name=iPhone Duo' test
+// When something fails, ask the relay why.
+switch await ConnectHealth.probe(pairing: pairing) {
+case .live: break
+case let health: show(health.message(handle: pairing.handle))   // offline, revoked, unreachable…
+}
 ```
 
-In the iOS simulator a bare test bundle has no Keychain entitlement, so the real-Keychain tests
-are skipped there (`KeychainAvailability`); bb shell's hosted `HostedKeychainTests` (in
-bb-shell-ios) cover the iOS Keychain with the access group. `HostedChecks/KeychainMigration/run.sh`
-runs `migrateSingleAccountItem` inside a throwaway iOS app that has an access group of its own
-and a shared one (moves within the group, a second run, and the two conflicts: one account in two
-groups, and an item outside a group-less store's default), on a simulator it creates and deletes;
-it is not part of `swift test`.
+### Sign in to a bb reached directly
 
-Every proof the client tests send goes through `BBProofVerifier`, a Swift copy of bb's
-`verifyDpopProof` with its replay cache. `LiveDeviceAccessTests` is opt-in: it runs the whole
-sign-in against a throwaway bb 0.52.0 that requires sign-in (its doc comment has the recipe:
-`bb-app@0.52.0` from npm under `mktemp -d`, its own ports, `BBCONNECTKIT_LIVE_ORIGIN` and
-`BBCONNECTKIT_LIVE_CODE_FILE`). Never point it at a bb you use.
+The person makes a pairing code on bb's Devices page and gives your app the code and the server's
+address.
+
+```swift
+import BBConnectKit
+
+let store = KeychainDeviceAccessStore(service: "com.example.myapp.devices")
+guard let origin = DeviceAccess.origin(of: typedURL) else { return }
+
+// Redeem the code for a sign-in bound to a new device key (in the Secure Enclave where there is one).
+let access = try await DeviceAccessClient.redeem(
+    code: typedCode,
+    origin: origin,
+    label: DeviceAccess.label(deviceName: "Ana's iPhone", appName: "MyApp")
+)
+
+// Check that bb takes it, then keep it.
+let client = try DeviceAccessClient(access: access, store: store)
+guard try await client.session().isSignedIn(as: access.credentialId) else { return }
+try store.save(access)
+
+// Signed requests: a fresh DPoP proof each time, renewal and bb's retries handled.
+let (data, response) = try await client.send(path: "/api/v1/threads")
+
+// A web view gets a one-hour browser session cookie.
+let browser = try await client.mintBrowserSession()
+```
+
+### Errors are sentences
+
+Everything the kit throws is a `MessageError`. Its `message` (also its `localizedDescription`) is
+a sentence for the person using the app, with the next step in it and never a secret:
+
+```swift
+do {
+    let pairing = try await ConnectPairing.redeem(code: code)
+} catch {
+    alert = error.message   // "That code has expired — codes last 10 minutes. Make a new one."
+}
+```
+
+The functions use typed throws, so `error` above is a `ConnectPairingError` you can switch over.
+
+## Documentation
+
+The package has a DocC catalog with symbol documentation for the whole public API and these
+articles:
+
+| Article | |
+| --- | --- |
+| [Getting started](Sources/BBConnectKit/BBConnectKit.docc/GettingStarted.md) | Add the package, choose a flow, make a first request |
+| [Pairing with bb Connect](Sources/BBConnectKit/BBConnectKit.docc/PairingWithBBConnect.md) | Machine codes, pairings, relay requests, desktop sessions, health |
+| [Direct-host device sign-in](Sources/BBConnectKit/BBConnectKit.docc/DirectHostDeviceSignIn.md) | Probing, pairing codes, device keys, signed requests, browser sessions |
+| [Session lifecycle and renewal](Sources/BBConnectKit/BBConnectKit.docc/SessionLifecycleAndRenewal.md) | What expires and when, what the kit renews, what your app has to do |
+| [Security model and storage](Sources/BBConnectKit/BBConnectKit.docc/SecurityModelAndStorage.md) | What is secret, where it is kept, what the kit refuses to do |
+| [Testing your integration](Sources/BBConnectKit/BBConnectKit.docc/TestingYourIntegration.md) | Fakes for the transport and the stores, no network |
+
+To read it with links between symbols, open the package in Xcode and choose **Product → Build
+Documentation**, or build the archive from a terminal:
+
+```sh
+xcodebuild docbuild -scheme BBConnectKit -destination 'generic/platform=macOS' -derivedDataPath .build/xcode
+```
+
+## Example
+
+[`Examples/`](Examples) has `bbconnect-demo`, a command-line walkthrough of both flows. It needs no
+bb, no account and no network: it pairs with stand-ins that answer in process and on `127.0.0.1`,
+with codes, tokens and keys made up at run time.
+
+```sh
+swift run --package-path Examples bbconnect-demo
+```
+
+## What is in the package
+
+| Type | What it does |
+| --- | --- |
+| `ConnectPairing` | `parseInput` (a bare code, bb's QR JSON, or a link with `?code=`) and `redeem` → `Pairing`, sending the device's name when given |
+| `Pairing` | One pairing: `https://<handle>.getbb.app`, machine id, credential. `relayRequest(path:)` and `relayHeaders` for requests through the relay |
+| `ConnectSession` | `mint` → `Minted` (`cookie()`, `cookieHeader`, `expiry(mintedAt:)`) for a web view; `dialHeaders` for a `/ws` upgrade |
+| `ConnectHealth` | `probe` → `.live`, `.offline`, `.revoked`, `.unreachable`, `.unreadable`, each with a message |
+| `PairingStore` / `KeychainPairingStore` | One Keychain item per handle, optional access group; `handles()` lists items without reading a secret; `migrateSingleAccountItem` moves an older single-pairing item |
+| `DeviceAccessClient` | `probe`, `redeem` (static); per sign-in: `send`, `session`, `renew`, `renewIfIdle`, `mintBrowserSession`, `signOut`, `forget` |
+| `DeviceAccess` | One sign-in: origin, server id, stored key, credential id, label, access token and expiries |
+| `DeviceAccessStore` / `KeychainDeviceAccessStore` | One Keychain item per origin, optional access group |
+| `DeviceBrowserSession` | The one-hour `bb_session_<port>` cookie for a web view |
+| `DeviceSigningKey`, `DeviceKeys`, `DPoP` | The P-256 device key (Secure Enclave where available, software otherwise) and the proofs made with it |
+| `HTTPClient` / `URLSessionHTTPClient` | The transport: ephemeral, cookie-less, never follows redirects. Pass your own to test without a network |
+| `MessageError`, `errorText`, `Redaction` | Errors as sentences, and scrubbing secrets from text you did not write |
+
+## Security
+
+- Pairing credentials, access tokens, session values and device keys are redacted whenever a value
+  that holds one is printed, interpolated, dumped or reflected, and are scrubbed from the text of
+  transport failures.
+- A machine code and the credential it buys are only ever sent to getbb.app and to the pairing's
+  own `https://<handle>.getbb.app`. A device's token is only sent to the origin it was issued for.
+- The transport never follows a redirect, so a credential cannot be carried to another host.
+- The Keychain stores write items as `AfterFirstUnlockThisDeviceOnly`: they never sync, and in the
+  data protection keychain (iOS, and macOS with an access group) they are not restored to another
+  device. Device keys are made in the Secure Enclave where there is one.
+
+[Security model and storage](Sources/BBConnectKit/BBConnectKit.docc/SecurityModelAndStorage.md) has
+the whole picture, including what is left to your app.
+
+To report a vulnerability, please do not put the details in a public issue. Open an issue that
+says only that you have a security report, and the maintainer will arrange a private channel.
+
+## Versions and upgrading
+
+[CHANGELOG.md](CHANGELOG.md) lists what changed in each release. The kit is pre-1.0: a minor
+version can change API, and the changelog says so when one does. Two notes for the apps that
+already use it:
+
+- **0.2.0 → 0.3.0** is source compatible. `DeviceAccess.label(deviceName:)` is deprecated in
+  favour of `label(deviceName:appName:)`.
+- **bb shell: before moving its pin off 0.1.0**, read
+  [Upgrading from 0.1.0](CHANGELOG.md#upgrading-from-010-bb-shell) in the changelog: one Keychain
+  migration case needs handling in the app first.
+
+## Used by
+
+- bb shell, an iOS client for bb (not public yet).
+- [bb Icon](https://github.com/gpambrozio/bb-menubar), a macOS menu bar indicator for bb threads.
+
+The kit began as bb Icon's Connect code and was shared with bb shell as a local package before it
+moved here with its history.
+
+## Contributing
+
+Issues and pull requests are welcome. [CONTRIBUTING.md](CONTRIBUTING.md) covers building, the
+tests (including the ones that need a simulator or a throwaway bb), and the rules for anything
+that touches a credential.
+
+```sh
+swift build
+swift test
+```
 
 ## Licence
 
-MIT (`LICENSE`).
+MIT. See [LICENSE](LICENSE).

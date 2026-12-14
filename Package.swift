@@ -2,8 +2,8 @@
 import PackageDescription
 
 // bb Connect pairing, sessions and Keychain storage, and bb 0.52.0's device
-// sign-in for directly reached servers, shared by bb shell (iOS) and, later,
-// bb-menubar (macOS). Foundation, Security and CryptoKit only.
+// sign-in for directly reached servers. Foundation, Security and CryptoKit
+// only: no dependencies. The runnable example is its own package in Examples/.
 let package = Package(
     name: "BBConnectKit",
     platforms: [.iOS(.v17), .macOS(.v14)],

@@ -84,8 +84,9 @@ let (data, response) = try await client.send(path: "/api/v1/threads")
 
 ### Show errors as they are written
 
-Everything the kit throws is a ``MessageError`` whose ``MessageError/message``
-is a sentence for the person using the app, with the next step in it and no
+The kit's own operations (pairing, sessions, health, device sign-in, the
+Keychain stores) throw a ``MessageError`` whose ``MessageError/message`` is a
+sentence for the person using the app, with the next step in it and no
 secret. It is also the error's `localizedDescription`:
 
 ```swift
@@ -98,7 +99,20 @@ do {
 
 The messages name no app ("this device", "this app"). To word a case your own
 way, switch on the error: every error type is an `Equatable` enum or struct with
-public cases. ``errorText(_:)`` gives a sentence for any `Error`, yours included.
+public cases.
+
+A request you send yourself through an ``HTTPClient``, such as the relay
+request above, throws whatever the transport throws: a `URLError` from
+``URLSessionHTTPClient``, not a ``MessageError``. ``errorText(_:)`` gives a
+sentence for any `Error`, the kit's, Foundation's or yours:
+
+```swift
+do {
+    let (data, response) = try await URLSessionHTTPClient.shared.send(request)
+} catch {
+    alert = errorText(error)
+}
+```
 
 ### Next steps
 

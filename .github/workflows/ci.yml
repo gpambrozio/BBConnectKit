@@ -102,8 +102,10 @@ jobs:
       - name: Toolchain
         run: xcodebuild -version
       - name: Build the documentation
-        # Warnings are errors: an undocumented parameter or a link to a
-        # symbol that no longer exists fails the build.
+        # DocC's warnings are errors: a link to a symbol that no longer
+        # exists, or a parameter left out of a documented parameter list,
+        # fails the build. A public declaration with no doc comment at all
+        # is not something DocC warns about, so it does not.
         run: |
           xcodebuild docbuild \
             -scheme BBConnectKit \

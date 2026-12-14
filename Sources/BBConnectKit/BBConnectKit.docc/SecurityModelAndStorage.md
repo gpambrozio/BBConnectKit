@@ -38,17 +38,30 @@ print(pairing)
 
 Reading the property itself (`pairing.credential`) still gives the value.
 Never pass that to a logger, an analytics event or an error message. In a
-test, read a secret into a local before comparing it: a failed expectation
-prints its operands.
+test, never compare a secret inside `#expect`: a failed expectation prints
+the values it compared, also when they were read into locals first. Compare
+outside the macro and expect the Boolean (<doc:TestingYourIntegration>).
 
 ### Error messages carry no secrets
 
 Every error the kit throws is a ``MessageError``. A message is built from a
 status code, one of bb's error codes, or a field's name; never from a
 server's answer, which on success holds the very credential being fetched.
-Where a transport error could echo what was sent, its text is scrubbed of
-the credential, token, cookie or code the request carried before it reaches a
-message. ``Redaction`` is the same scrubbing for your app's own messages.
+
+A request that gets no answer is described by the kind of failure alone: a
+sentence the kit writes from the failure's error domain and code ("The
+request timed out."), or from its type's name. The failure's own text is
+never used, because a transport may quote the request in it, and a request
+carries more than the kit could scrub out: a token and a proof, but also
+whatever your app put in the path, the query and the body.
+
+A machine-code payload is not trusted either: when one names another apex,
+the error names that apex by scheme and host only
+(``ConnectPairingError/foreignApex(_:)``).
+
+``Redaction`` is for your app's own messages, where text you did not write
+has to be shown. It replaces exact occurrences of the secrets you give it,
+so prefer, as the kit does, not to show such text at all.
 
 ### Credentials go to one place only
 
@@ -67,8 +80,8 @@ message. ``Redaction`` is the same scrubbing for your app's own messages.
 
 ### The transport keeps nothing and follows nothing
 
-``URLSessionHTTPClient`` uses an ephemeral session: no disk cache, no cookie
-store, no cookies sent. It never follows a redirect. A followed redirect
+``URLSessionHTTPClient`` uses an ephemeral session with no cache, in memory
+or on disk, no cookie store, and no cookies sent. It never follows a redirect. A followed redirect
 re-sends the request's headers — the machine credential, or a token and its
 proof — to whatever host the `Location` names, so a 3xx is handed back as the
 answer, and every caller in the kit treats it as a refusal.
@@ -155,6 +168,10 @@ Nothing is written anywhere else: no file, no `UserDefaults`, no cache.
 - **Web view cookies.** A session cookie installed in a web view's data store
   lives there, outside the Keychain. Use a non-persistent store, or remove
   the store when the server is forgotten.
+- **One cookie store per pairing.** Every bb Connect session cookie has the
+  same name and domain, so two pairings in one web view data store overwrite
+  each other's session. Give each pairing its own store
+  (<doc:PairingWithBBConnect>).
 - **Gate the app if you need to.** Items are readable whenever the app runs
   after first unlock. An app that wants Face ID before it shows a server adds
   that itself.

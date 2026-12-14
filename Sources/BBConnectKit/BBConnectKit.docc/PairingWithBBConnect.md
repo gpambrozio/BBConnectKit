@@ -57,11 +57,25 @@ The redeem can fail in ways worth telling apart
 (``ConnectPairingError``): the code ``ConnectPairingError/expired`` or was
 ``ConnectPairingError/alreadyUsed``, the account has no free slot
 (``ConnectPairingError/machineLimit``), or getbb.app was
-``ConnectPairingError/unreachable(_:)`` — in which case the code is unspent and
-the same one can be tried again. After
-``ConnectPairingError/unreadableAnswer`` the code may have been spent without
-your app getting a pairing; the message tells the person to check the
-dashboard.
+``ConnectPairingError/unreachable(_:)``.
+
+Two outcomes leave it unknown whether the code was spent:
+
+- ``ConnectPairingError/unreachable(_:)`` when no answer arrived. The request
+  may never have left the device, in which case the same code still works.
+  Or getbb.app may have received it, paired a device and spent the code, and
+  only the answer was lost, with the credential in it. Trying the same code
+  again is the way to find out: a pairing means the first try never arrived,
+  and ``ConnectPairingError/alreadyUsed`` means it did.
+- ``ConnectPairingError/unreadableAnswer``: getbb.app answered a success your
+  app could not read.
+
+In both, the account may now list a device whose credential your app never
+got. It is harmless but takes a machine slot until the person removes it at
+getbb.app/dashboard, and they need a new code to pair. The message of
+``ConnectPairingError/unreadableAnswer`` says so; after an
+``ConnectPairingError/alreadyUsed`` that follows an unreachable try, say it
+yourself.
 
 ### Keep it
 
@@ -108,16 +122,60 @@ for (name, value) in try await ConnectSession.dialHeaders(pairing: pairing) {
     upgrade.setValue(value, forHTTPHeaderField: name)
 }
 
-// A web view: mint once, install the cookie, load the page.
+// A web view: a data store for this pairing alone, then mint, install the
+// cookie and load the page.
+let configuration = WKWebViewConfiguration()
+configuration.websiteDataStore = dataStore(for: pairing)   // see below
+let webView = WKWebView(frame: .zero, configuration: configuration)
+
 let minted = try await ConnectSession.mint(pairing: pairing)
 if let cookie = minted.cookie() {
-    await webView.configuration.websiteDataStore.httpCookieStore.setCookie(cookie)
+    await configuration.websiteDataStore.httpCookieStore.setCookie(cookie)
 }
 webView.load(URLRequest(url: pairing.serverURL))
 ```
 
 A session expires; <doc:SessionLifecycleAndRenewal> says when to mint the next
 one.
+
+### Give each pairing its own cookie store
+
+Every desktop session cookie has the same name
+(``ConnectSession/cookieName``), the same domain
+(``ConnectSession/cookieDomain``, shared by every server under getbb.app) and
+the same path. A cookie store holds one cookie with that name, so two
+pairings must never share a store: installing the second pairing's cookie
+replaces the first's, and the first web view then sends the other pairing's
+session. If the two pairings belong to different bb Connect accounts, the
+first view loses its server; either way a view is acting with a session that
+is not its own.
+
+WebKit's default data store is shared by every web view that does not ask for
+another, so do not use it for more than one pairing. Choose the pairing's
+store before you make its web view, and use that store for that pairing only:
+
+```swift
+/// One website data store per pairing, for as long as the app runs.
+@MainActor
+final class PairingDataStores {
+    private var stores: [String: WKWebsiteDataStore] = [:]
+
+    func dataStore(for pairing: Pairing) -> WKWebsiteDataStore {
+        if let store = stores[pairing.handle] { return store }
+        // In memory only: nothing of the session outlives the app.
+        let store = WKWebsiteDataStore.nonPersistent()
+        stores[pairing.handle] = store
+        return store
+    }
+}
+```
+
+To keep bb's page state between launches, use
+`WKWebsiteDataStore(forIdentifier:)` with a `UUID` you save for each pairing,
+and remove that store (`WKWebsiteDataStore.remove(forIdentifier:)`) when the
+pairing is forgotten. A WebSocket dialed with
+``ConnectSession/dialHeaders(pairing:http:)`` carries its cookie as a header
+and uses no store.
 
 ### Say why a server cannot be reached
 

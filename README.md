@@ -72,9 +72,15 @@ if let request = pairing.relayRequest(path: "/api/v1/threads") {
     let (data, response) = try await URLSessionHTTPClient.shared.send(request)
 }
 
-// A web view or a WebSocket needs a desktop session instead of the header.
+// A web view or a WebSocket needs a desktop session instead of the header. Every pairing's
+// session cookie has the same name, domain and path, so give each pairing's web view a website
+// data store of its own, made before the web view. In a shared store (WebKit's default one
+// included) a second pairing's session would replace the first's.
+let configuration = WKWebViewConfiguration()
+configuration.websiteDataStore = .nonPersistent()   // or WKWebsiteDataStore(forIdentifier:), one id per pairing
+let webView = WKWebView(frame: .zero, configuration: configuration)
 let minted = try await ConnectSession.mint(pairing: pairing)
-if let cookie = minted.cookie() { await webView.configuration.websiteDataStore.httpCookieStore.setCookie(cookie) }
+if let cookie = minted.cookie() { await configuration.websiteDataStore.httpCookieStore.setCookie(cookie) }
 
 // When something fails, ask the relay why.
 switch await ConnectHealth.probe(pairing: pairing) {
@@ -115,8 +121,9 @@ let browser = try await client.mintBrowserSession()
 
 ### Errors are sentences
 
-Everything the kit throws is a `MessageError`. Its `message` (also its `localizedDescription`) is
-a sentence for the person using the app, with the next step in it and never a secret:
+The kit's own operations (pairing, sessions, health, device sign-in, the Keychain stores) throw a
+`MessageError`. Its `message` (also its `localizedDescription`) is a sentence for the person using
+the app, with the next step in it and never a secret:
 
 ```swift
 do {
@@ -126,7 +133,19 @@ do {
 }
 ```
 
-The functions use typed throws, so `error` above is a `ConnectPairingError` you can switch over.
+`redeem` uses typed throws, so `error` above is a `ConnectPairingError` you can switch over.
+
+A request you send yourself through an `HTTPClient`, like the relay request above, throws
+whatever the transport throws: a `URLError` from `URLSessionHTTPClient`, not a `MessageError`.
+`errorText(_:)` gives a sentence for any error, the kit's or not:
+
+```swift
+do {
+    let (data, response) = try await URLSessionHTTPClient.shared.send(request)
+} catch {
+    alert = errorText(error)   // "The Internet connection appears to be offline."
+}
+```
 
 ## Documentation
 
@@ -179,11 +198,12 @@ swift run --package-path Examples bbconnect-demo
 ## Security
 
 - Pairing credentials, access tokens, session values and device keys are redacted whenever a value
-  that holds one is printed, interpolated, dumped or reflected, and are scrubbed from the text of
-  transport failures.
+  that holds one is printed, interpolated, dumped or reflected. No error message is built from a
+  request, an answer's body or a transport failure's own text.
 - A machine code and the credential it buys are only ever sent to getbb.app and to the pairing's
   own `https://<handle>.getbb.app`. A device's token is only sent to the origin it was issued for.
-- The transport never follows a redirect, so a credential cannot be carried to another host.
+- The transport never follows a redirect, so a credential cannot be carried to another host. It
+  stores no cookies and has no cache.
 - The Keychain stores write items as `AfterFirstUnlockThisDeviceOnly`: they never sync, and in the
   data protection keychain (iOS, and macOS with an access group) they are not restored to another
   device. Device keys are made in the Secure Enclave where there is one.
@@ -200,9 +220,14 @@ says only that you have a security report, and the maintainer will arrange a pri
 version can change API, and the changelog says so when one does. Two notes for the apps that
 already use it:
 
-- **0.2.0 → 0.3.0** has one breaking change: `DeviceAccess.label(deviceName:)` is removed. Call
-  `DeviceAccess.label(deviceName:appName:)` with your app's name instead. Everything else is
-  source compatible.
+- **0.2.0 → 0.3.0** has one breaking change for every adopter: `DeviceAccess.label(deviceName:)`
+  is removed. Call `DeviceAccess.label(deviceName:appName:)` with your app's name instead. Two
+  more changes need an edit in some code, and the changelog's
+  [Upgrading from 0.2.0](CHANGELOG.md#upgrading-from-020) has the fix for each:
+  - a `PairingStore` of your own that declares `load(handle:)` with less than the store's own
+    visibility no longer compiles;
+  - a `catch let error as ConnectPairingError` after `parseInput` or `redeem` alone now warns
+    that the cast always succeeds, which fails a build that treats warnings as errors.
 - **bb shell: before moving its pin off 0.1.0**, read
   [Upgrading from 0.1.0](CHANGELOG.md#upgrading-from-010-bb-shell) in the changelog: one Keychain
   migration case needs handling in the app first.

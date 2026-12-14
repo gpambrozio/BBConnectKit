@@ -57,7 +57,8 @@ use**: it signs a device in and out. Run it when you change `DeviceAccessClient`
   the transport is the `HTTPClient` protocol, and `Tests/BBConnectKitTests/Support` has fakes for
   it and for both stores. Every DPoP proof the client tests send goes through `BBProofVerifier`, a
   Swift copy of bb's `verifyDpopProof` with its replay cache.
-- **Documentation.** Every public declaration has a doc comment, and the documentation build must
+- **Documentation.** Every public declaration has a doc comment (reviewers check this: the
+  documentation build does not notice a missing one), and the documentation build must
   stay free of warnings. If a change alters what an adopter does, update the article that covers
   it in `Sources/BBConnectKit/BBConnectKit.docc` and the example if it shows that step.
 - **A changelog entry** under *Unreleased* in `CHANGELOG.md`.
@@ -74,8 +75,10 @@ secrets. The kit's promise is that it never shows one, so:
 - A type that holds a secret prints as `<redacted>`: implement `CustomStringConvertible`,
   `CustomDebugStringConvertible` and `CustomReflectable` together, as `Pairing` does, and add a
   test that `"\(value)"`, `String(reflecting:)` and `dump` do not contain it.
-- An error message never quotes a secret, a response body, or the text of a transport failure
-  that has not been through `Redaction.scrub`.
+- An error message never quotes a secret, a response body, a scanned payload, or a transport
+  failure's own text. A request that got no answer is described with `transportFailureText`,
+  which uses the failure's kind alone. In a test, never compare a secret inside `#expect`: a
+  failure prints the compared values. Compute a Boolean first and expect that.
 - A credential is only ever sent to the host it belongs to. Requests are built from a path and the
   stored origin, never from a caller's URL, and `HTTPClient` implementations must not follow
   redirects.

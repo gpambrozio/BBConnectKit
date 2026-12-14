@@ -96,12 +96,18 @@ server.
 
 ### Keep secrets out of test output
 
-A failed expectation prints its operands. The kit's types redact themselves,
-but a bare `String` does not:
+A failed expectation prints the values it compared, whether they were
+written inside the macro or read into locals first. The kit's types redact
+themselves, but a bare `String` does not, so a failed
+`#expect(pairing.credential == expected)` prints the credential. Compare
+outside the macro and expect only the answer:
 
 ```swift
-let credential = pairing.credential        // read it into a local…
-#expect(credential == "cred-test")         // …so a failure shows the fake value only
+let credentialMatches = pairing.credential == expected
+#expect(credentialMatches)                 // a failure prints "false", and no value
+
+let leaked = error.localizedDescription.contains(pairing.credential)
+#expect(!leaked)
 ```
 
 Use obviously fake values in fixtures (`cred-test`, `bbt_test.mac`), so a

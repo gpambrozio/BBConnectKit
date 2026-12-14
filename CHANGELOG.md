@@ -7,9 +7,14 @@ with what to do about it.
 
 ## Unreleased
 
-Planned as 0.3.0. **One breaking change:** `DeviceAccess.label(deviceName:)` is removed (see
-Removed). Everything else is source compatible with 0.2.0, and nothing the kit sends or accepts on
-the wire changed.
+Planned as 0.3.0. **One breaking change for every adopter:** `DeviceAccess.label(deviceName:)` is
+removed (see Removed). Two more changes need an edit in some code: a custom `PairingStore` with
+its own non-public `load(handle:)`, and a `catch` that casts to `ConnectPairingError`; see
+[Upgrading from 0.2.0](#upgrading-from-020). Everything else is source compatible with 0.2.0.
+
+On the wire, the kit's own requests to getbb.app and to bb are what 0.2.0 sent. The request
+builders that are new in this release encode a literal `+` in a query as `%2B`, and the relay's
+session cookie built for a web view says `SameSite=Lax`, as the relay's own does.
 
 ### Added
 
@@ -45,7 +50,19 @@ the wire changed.
 ### Changed
 
 - `ConnectPairing.parseInput` and both `redeem` functions declare `throws(ConnectPairingError)`.
-  Existing `catch` clauses keep working; a `catch` after them no longer needs a cast.
+  A `catch` after them no longer needs a cast, and one that still casts can warn (see
+  [Upgrading from 0.2.0](#upgrading-from-020)).
+- **A transport failure is named by its kind, not by its own text.** Where no answer arrives, the
+  detail in `ConnectPairingError.unreachable`, `ConnectSessionError.failed`,
+  `ConnectHealthFinding.unreachable` and `DeviceAccessError.unreachable` is now a sentence the kit
+  writes from the failure's error domain and code (for example "The request timed out."), or
+  from its type's name. Before, it was the failure's own description with known secrets
+  scrubbed out, which could still carry whatever else a transport quoted from the request.
+- `ConnectPairingError.foreignApex` carries the refused apex as its scheme, host and port alone,
+  or `another service` when it is not an http or https URL with a plain host name, instead of
+  the scanned payload's text.
+- `URLSessionHTTPClient.defaultConfiguration()` has no URL cache at all (`urlCache` is nil).
+  Before, cached answers were never read but could still be kept in memory.
 - `MessageError` refines `LocalizedError`, so `localizedDescription` on any of the kit's errors is
   its `message` instead of Foundation's generic sentence.
 - A `URLSessionHTTPClient` now invalidates its `URLSession` when it is released. Calls that used to
@@ -56,6 +73,26 @@ the wire changed.
 - **Breaking:** `DeviceAccess.label(deviceName:)`, which named bb shell whatever app called it.
   Migration: call `DeviceAccess.label(deviceName: name, appName: "<your app's name>")`; with
   `appName: "bb shell"` it returns exactly what the old function did.
+
+### Upgrading from 0.2.0
+
+- **`DeviceAccess.label(deviceName:)` is gone.** Call `label(deviceName:appName:)`, as above.
+- **A `PairingStore` of your own with its own `load(handle:)`.** `load(handle:)` is now a
+  requirement of the protocol, so a method with that name in a conforming type is taken as its
+  implementation and must be at least as visible as the type. A `public` store that declared it
+  without `public` fails with "method 'load(handle:)' must be declared public because it matches
+  a requirement in public protocol 'PairingStore'". Fix: mark it `public`, and give it the
+  protocol's shape, `func load(handle: String) throws -> Pairing?`. A store that never declared
+  one needs nothing: the default still searches `loadAll()`.
+- **A `catch` that casts to `ConnectPairingError`.** In a `do` whose only throwing calls are
+  `ConnectPairing.parseInput` or `ConnectPairing.redeem`, `catch let error as ConnectPairingError`
+  now warns "'as' test is always true", and a build with warnings as errors fails. Fix: write a
+  plain `catch`; `error` in it is already a `ConnectPairingError`. A `do` that also calls
+  something else that throws is unaffected.
+- **Code that compares a failure's detail.** The detail of an `unreachable` or `failed` error is
+  now the kit's own sentence (see Changed), and `foreignApex` carries a sanitized apex. Tests
+  that compared either with a transport error's text or with a payload's text need the new
+  values.
 
 ## 0.2.0 (2026-12-13)
 

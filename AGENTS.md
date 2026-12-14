@@ -15,15 +15,20 @@ xcodebuild docbuild -scheme BBConnectKit -destination 'generic/platform=macOS' \
   -derivedDataPath .build/xcode OTHER_DOCC_FLAGS=--warnings-as-errors
 ```
 
-CI runs all four. A new public declaration without a doc comment, or a broken symbol link in an
-article, fails the documentation build.
+CI runs all four. The documentation build fails on what DocC warns about: a broken symbol link in
+an article or a doc comment, or a parameter left out of a symbol's parameter list. It does not
+notice a public declaration with no doc comment at all, so write one for every public declaration
+and check for it in review.
 
 ## Rules
 
 - **Secrets never show.** Codes, credentials, tokens, cookie values and keys print as `<redacted>`
   and never appear in an error message, a log, a test expectation's failure text, an example's
   output or a commit. Types that hold one implement `CustomStringConvertible`,
-  `CustomDebugStringConvertible` and `CustomReflectable` together, with a test.
+  `CustomDebugStringConvertible` and `CustomReflectable` together, with a test. An error message
+  is never built from a transport failure's own text (`transportFailureText` names its kind), a
+  response body or a scanned payload. `#expect` prints the values it compares when it fails, so a
+  test compares a secret outside the macro and expects the Boolean.
 - **A credential goes only to its own host.** Requests are built from the stored origin or handle
   plus a path. `HTTPClient` implementations must not follow redirects.
 - **Do not change what goes on the wire** without evidence from bb's sources (`get-bb/bb`, cited

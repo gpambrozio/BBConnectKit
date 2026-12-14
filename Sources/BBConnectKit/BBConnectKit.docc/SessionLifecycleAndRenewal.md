@@ -25,7 +25,10 @@ HTTP requests through the relay carry the machine credential and need none.
 when the socket drops, dial again and a fresh session comes with it.
 
 **A web view** keeps one session and replaces it shortly before it expires,
-as bb's own apps do:
+as bb's own apps do. The web view must have a data store that belongs to this
+pairing alone (<doc:PairingWithBBConnect>): every pairing's cookie has the
+same name, and in a shared store each renewal would overwrite another
+pairing's session.
 
 ```swift
 func keepSession(for pairing: Pairing, in webView: WKWebView) async throws {

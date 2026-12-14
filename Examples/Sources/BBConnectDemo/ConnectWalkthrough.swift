@@ -35,11 +35,22 @@ func connectWalkthrough() async throws {
     try expect(pairing.handle == "studio", "the pairing to be with studio")
     try expect(await relay.pairedDeviceNames == ["Demo Mac"], "the dashboard to list the device by name")
 
-    step("A code works once.")
+    step("A code works once: a second try is told it was already used.")
     do {
         _ = try await ConnectPairing.redeem(code: code, deviceName: "Demo Mac", http: relay)
         throw DemoFailure(message: "A used code was accepted.")
     } catch let error as ConnectPairingError {
+        try expect(error == .alreadyUsed, "the spent code to be refused as already used")
+        note("“\(error.message)”")
+    }
+    try expect(await relay.pairedDeviceNames == ["Demo Mac"], "the second try to pair nothing")
+
+    step("A code getbb.app never made is refused, and not as a used one.")
+    do {
+        _ = try await ConnectPairing.redeem(code: "mc_never-made", deviceName: "Demo Mac", http: relay)
+        throw DemoFailure(message: "A made-up code was accepted.")
+    } catch let error as ConnectPairingError {
+        try expect(error == .refused, "the made-up code to be refused")
         note("“\(error.message)”")
     }
 

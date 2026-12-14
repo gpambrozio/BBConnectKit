@@ -18,6 +18,7 @@ public actor StandInRelay: HTTPClient {
     public let handle: String
 
     private var codes: Set<String> = []
+    private var spentCodes: Set<String> = []
     private var credentials: Set<String> = []
     private var deviceNames: [String] = []
     private var live = true
@@ -98,7 +99,12 @@ public actor StandInRelay: HTTPClient {
         guard let body = request.httpBody, let object = try? JSONSerialization.jsonObject(with: body) as? [String: Any],
               let code = object["code"] as? String
         else { return (400, #"{"error":"invalid-request"}"#) }
-        guard codes.remove(code) != nil else { return (400, #"{"error":"invalid-code"}"#) }
+        // As getbb.app answers (`redeemMachineCode`, get-bb/bb at
+        // desktop-v0.52.0): a code already redeemed is 409 `already-used`,
+        // and one it never made is 404 `invalid-code`.
+        if spentCodes.contains(code) { return (409, #"{"error":"already-used"}"#) }
+        guard codes.remove(code) != nil else { return (404, #"{"error":"invalid-code"}"#) }
+        spentCodes.insert(code)
         let credential = "cred-demo-" + ProofCheck.random(bytes: 24)
         credentials.insert(credential)
         deviceNames.append(object["deviceName"] as? String ?? "(unnamed)")

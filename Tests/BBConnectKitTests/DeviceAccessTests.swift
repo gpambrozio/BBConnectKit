@@ -155,13 +155,6 @@ struct DeviceAccessTests {
         }
     }
 
-    @available(*, deprecated)
-    @Test("the deprecated label still names bb shell")
-    func deprecatedLabel() {
-        #expect(DeviceAccess.label(deviceName: "Duo") == "Duo · bb shell")
-        #expect(DeviceAccess.label(deviceName: "") == "bb shell")
-    }
-
     @Test("a session needs sign-in only when the server requires it and the caller is out")
     func needsSignIn() {
         func session(authenticated: Bool, requireSignIn: Bool) -> AccessSession {

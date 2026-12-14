@@ -7,8 +7,9 @@ with what to do about it.
 
 ## Unreleased
 
-Planned as 0.3.0. Source compatible with 0.2.0: nothing was removed or renamed, and nothing the
-kit sends or accepts on the wire changed.
+Planned as 0.3.0. **One breaking change:** `DeviceAccess.label(deviceName:)` is removed (see
+Removed). Everything else is source compatible with 0.2.0, and nothing the kit sends or accepts on
+the wire changed.
 
 ### Added
 
@@ -24,7 +25,8 @@ kit sends or accepts on the wire changed.
 - **A default transport.** `URLSessionHTTPClient.shared`, and `http:` now defaults to it in
   `ConnectPairing.redeem(code:deviceName:http:)`, `ConnectSession.mint`, `ConnectSession.dialHeaders`
   and `ConnectHealth.probe`, as it already did for device sign-in.
-- **`DeviceAccess.label(deviceName:appName:)`**, which names your app in bb's Devices list.
+- **`DeviceAccess.label(deviceName:appName:)`**, which names your app in bb's Devices list. It
+  replaces `label(deviceName:)` (see Removed).
 - **`AccessSession.needsSignIn`**: whether a probed server wants a pairing code from this caller.
 - **`PairingStore.load(handle:)`** is a protocol requirement with a default, so a store can read
   one pairing without reading them all. `KeychainPairingStore` does.
@@ -49,10 +51,11 @@ kit sends or accepts on the wire changed.
 - A `URLSessionHTTPClient` now invalidates its `URLSession` when it is released. Calls that used to
   make a client per request share `URLSessionHTTPClient.shared`.
 
-### Deprecated
+### Removed
 
-- `DeviceAccess.label(deviceName:)`, which names bb shell whatever app calls it. Use
-  `label(deviceName:appName:)`. The old function still works and returns what it did.
+- **Breaking:** `DeviceAccess.label(deviceName:)`, which named bb shell whatever app called it.
+  Migration: call `DeviceAccess.label(deviceName: name, appName: "<your app's name>")`; with
+  `appName: "bb shell"` it returns exactly what the old function did.
 
 ## 0.2.0 (2026-12-13)
 

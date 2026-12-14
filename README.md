@@ -200,8 +200,9 @@ says only that you have a security report, and the maintainer will arrange a pri
 version can change API, and the changelog says so when one does. Two notes for the apps that
 already use it:
 
-- **0.2.0 → 0.3.0** is source compatible. `DeviceAccess.label(deviceName:)` is deprecated in
-  favour of `label(deviceName:appName:)`.
+- **0.2.0 → 0.3.0** has one breaking change: `DeviceAccess.label(deviceName:)` is removed. Call
+  `DeviceAccess.label(deviceName:appName:)` with your app's name instead. Everything else is
+  source compatible.
 - **bb shell: before moving its pin off 0.1.0**, read
   [Upgrading from 0.1.0](CHANGELOG.md#upgrading-from-010-bb-shell) in the changelog: one Keychain
   migration case needs handling in the app first.

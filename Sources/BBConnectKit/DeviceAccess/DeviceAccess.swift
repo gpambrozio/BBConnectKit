@@ -199,12 +199,6 @@ public struct DeviceAccess: Codable, Equatable, Sendable {
         return name.isEmpty ? app : name + suffix
     }
 
-    /// bb shell's label, `<device name> · bb shell`.
-    @available(*, deprecated, message: "Names bb shell, whatever app calls it. Use label(deviceName:appName:) with your app's name.")
-    public static func label(deviceName: String) -> String {
-        label(deviceName: deviceName, appName: "bb shell")
-    }
-
     // MARK: - Checks
 
     static func isLabel(_ label: String) -> Bool {

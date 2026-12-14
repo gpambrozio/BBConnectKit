@@ -22,8 +22,8 @@ public enum DeviceAccessError: MessageError, Equatable, Sendable {
     /// The access routes answered 404: a bb older than 0.52.0, which has no
     /// device sign-in.
     case notSupported
-    /// No answer: the server could not be reached. The detail is the
-    /// transport's, scrubbed of any secret sent.
+    /// No answer: the server could not be reached. The detail names the
+    /// kind of failure, never the transport's own text.
     case unreachable(String)
     /// Any other refusal: the HTTP status and bb's error code, if any.
     case refused(status: Int, code: String?)
@@ -31,9 +31,12 @@ public enum DeviceAccessError: MessageError, Equatable, Sendable {
     case unreadableAnswer(String)
     /// The device key could not be made, restored or used.
     case key(String)
-    /// The Keychain did not keep a renewed sign-in. The renewal itself
-    /// worked: the sign-in in memory is current, and the stored one can
-    /// still be renewed, since bb renews from an older token.
+    /// The store did not keep a renewed sign-in. The renewal itself worked:
+    /// the sign-in in memory is current, and the stored one can still be
+    /// renewed, since bb renews from an older token
+    /// (``DeviceAccessClient/storageProblem``). The detail names the origin
+    /// and the kind of failure: the Keychain's `OSStatus`, or a custom
+    /// store's error type and code, never that error's own text.
     case storage(String)
     /// Something given to the call is unusable (an empty code, a label over
     /// 80 characters, a URL that is not an origin). The detail says which.

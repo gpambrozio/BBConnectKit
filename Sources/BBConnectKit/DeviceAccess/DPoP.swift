@@ -14,10 +14,22 @@ import Foundation
 ///
 /// A proof is single-use (bb keeps every `jti` it has seen) and bound to its
 /// method and URL, so one proof per request, made just before it is sent.
+///
+/// ``DeviceAccessClient`` makes every proof its requests need; these are the
+/// parts, public for a verifier or a transport of your own.
 public enum DPoP {
     /// The proof for one request. `url` is the request's own URL; `accessToken`
     /// is the token the request carries in `Authorization: DPoP`, or nil
     /// (a redeem, or a renewal, whose proof has no `ath`).
+    ///
+    /// - Parameters:
+    ///   - key: The device key the credential is bound to.
+    ///   - method: The request's HTTP method.
+    ///   - url: The request's URL; its query and fragment are left out.
+    ///   - accessToken: The token the request presents, hashed into `ath`.
+    ///   - now: The proof's `iat`.
+    ///   - jti: The proof's unique id; a new UUID by default.
+    /// - Returns: The proof, a compact JWS, for the `DPoP` header.
     public static func proof(
         key: any DeviceSigningKey,
         method: String,
@@ -104,10 +116,16 @@ public enum DPoP {
         base64URL(Data(SHA256.hash(data: Data(accessToken.utf8))))
     }
 
+    /// A P-256 public key as a JSON Web Key: the members bb reads, and no
+    /// private `d`.
     public struct JWK: Codable, Equatable, Sendable {
+        /// The key type, `EC`.
         public var kty = "EC"
+        /// The curve, `P-256`.
         public var crv = "P-256"
+        /// The x coordinate, base64url.
         public let x: String
+        /// The y coordinate, base64url.
         public let y: String
     }
 

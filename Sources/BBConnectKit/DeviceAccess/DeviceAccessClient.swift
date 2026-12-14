@@ -7,20 +7,41 @@ import Foundation
 /// `apps/server/src/routes/access.ts`); bb's own app is the model for when to
 /// renew and retry (`apps/mobile/src/lib/device-auth/direct-device-auth.ts`).
 ///
+/// Before there is a sign-in, the static calls: ``probe(origin:http:)`` asks
+/// what a server offers, and
+/// ``redeem(code:origin:label:http:makeKey:now:)`` turns a pairing code into
+/// a ``DeviceAccess``. With one, make a client:
+///
+/// ```swift
+/// let access = try await DeviceAccessClient.redeem(code: code, origin: origin, label: label)
+/// let client = try DeviceAccessClient(access: access, store: store)
+/// guard try await client.session().isSignedIn(as: access.credentialId) else { … }
+/// try store.save(access)
+///
+/// let (data, response) = try await client.send(path: "/api/v1/threads")
+/// ```
+///
 /// One client per signed-in origin, shared by everything that uses that
 /// sign-in: renewals are single-flight, and each renewed token is written to
 /// the store, since a renewal needs the latest token kept. The client never
-/// deletes the stored sign-in: after `signOut`, or once bb has said it is
-/// signed out, the app removes it. `signOut` and `forget` end the client
-/// first, whatever bb answered, so nothing it still has out (a renewal runs
-/// on in its own task even when its caller is cancelled) writes the sign-in
-/// back or hands a result to anyone.
+/// deletes the stored sign-in: after ``signOut()``, or once bb has said it is
+/// signed out, the app removes it. ``signOut()`` and ``forget()`` end the
+/// client first, whatever bb answered, so nothing it still has out (a renewal
+/// runs on in its own task even when its caller is cancelled) writes the
+/// sign-in back or hands a result to anyone.
 ///
 /// Every request goes to the sign-in's own origin only, through `http`, which
-/// must not follow redirects (`URLSessionHTTPClient` doesn't): a redirect
+/// must not follow redirects (``URLSessionHTTPClient`` doesn't): a redirect
 /// would carry the token and proof elsewhere. A 3xx is a refusal. Each
 /// request gets its own DPoP proof, made just before it is sent.
+///
+/// Retries are bb's own app's: a token with under 60 s left is renewed
+/// first; `access_token_expired` renews and retries once;
+/// `invalid_dpop_proof` retries once with a fresh proof, then is
+/// ``DeviceAccessError/keyRefused``; `unauthenticated` is
+/// ``DeviceAccessError/signedOut``, and the client makes no more requests.
 public actor DeviceAccessClient {
+    /// The sign-in as it is now: the latest renewal's token and expiries.
     public private(set) var access: DeviceAccess
     /// bb has said this sign-in is gone (`unauthenticated`), or `signOut`
     /// signed it out. Every later call throws `.signedOut` without a request.
@@ -29,6 +50,12 @@ public actor DeviceAccessClient {
     /// renewal itself worked and the sign-in in memory is current, so
     /// requests carry on; the app reports this (the stored token is older
     /// but still renews, since bb renews from an older token).
+    ///
+    /// The sentence names the origin and the kind of failure. It has
+    /// ``KeychainDeviceAccessStoreError``'s own message, which names an
+    /// `OSStatus`; any other store's error is named by its type and code
+    /// alone, never by its own text, which could quote the sign-in it was
+    /// given to save.
     public private(set) var storageProblem: String?
     /// Ended here by `forget` or `signOut`, whatever bb answered.
     public private(set) var isForgotten = false
@@ -42,11 +69,22 @@ public actor DeviceAccessClient {
     private let now: @Sendable () -> Date
     private var renewal: Task<Result<DeviceAccess, DeviceAccessError>, Never>?
 
-    /// `store` receives every renewed sign-in; nil keeps it in memory only.
+    /// A client for one sign-in. Makes no request.
+    ///
+    /// - Parameters:
+    ///   - access: The sign-in, from
+    ///     ``redeem(code:origin:label:http:makeKey:now:)`` or a store.
+    ///   - store: Receives every renewed sign-in; nil keeps it in memory
+    ///     only. The client never saves the first one or deletes any: the
+    ///     app does.
+    ///   - http: The transport. Must not follow redirects (``HTTPClient``).
+    ///   - now: The clock, for tests.
+    /// - Throws: ``DeviceAccessError/key(_:)`` when the stored key cannot be
+    ///   restored on this device.
     public init(
         access: DeviceAccess,
         store: (any DeviceAccessStore)?,
-        http: any HTTPClient = URLSessionHTTPClient(),
+        http: any HTTPClient = URLSessionHTTPClient.shared,
         now: @escaping @Sendable () -> Date = { Date() }
     ) throws(DeviceAccessError) {
         do {
@@ -74,9 +112,23 @@ public actor DeviceAccessClient {
     /// What `origin` offers: no device sign-in (bb 0.51 or older), or its
     /// access session for an anonymous caller (whether sign-in is required,
     /// and whether this caller is in anyway because it isn't).
-    public static func probe(origin: String, http: any HTTPClient = URLSessionHTTPClient()) async throws(DeviceAccessError) -> AccessProbe {
+    ///
+    /// ```swift
+    /// switch try await DeviceAccessClient.probe(origin: origin) {
+    /// case .noDeviceSignIn: break                              // bb before 0.52
+    /// case .session(let session) where session.needsSignIn:   // ask for a code
+    ///     askForCode()
+    /// case .session: break                                     // open server
+    /// }
+    /// ```
+    ///
+    /// - Parameters:
+    ///   - origin: The server, spelled as ``DeviceAccess/origin(of:)``
+    ///     spells it.
+    ///   - http: The transport. Must not follow redirects (``HTTPClient``).
+    public static func probe(origin: String, http: any HTTPClient = URLSessionHTTPClient.shared) async throws(DeviceAccessError) -> AccessProbe {
         let url = try url(origin: origin, path: sessionPath)
-        let (data, response) = try await send(request("GET", url), http: http, secrets: [])
+        let (data, response) = try await send(request("GET", url), http: http)
         if response.statusCode == 404 { return .noDeviceSignIn }
         try check(data, response, signedIn: false)
         return .session(try decodeSession(data))
@@ -85,16 +137,32 @@ public actor DeviceAccessClient {
     /// Redeems a pairing code (from `bb access pair`, bb's Devices page, or
     /// the page's own `adopt-device`) as a device credential bound to a new
     /// key, and returns the sign-in. Nothing is stored: the caller saves it
-    /// once it has checked it (`session()`).
+    /// once it has checked it (``session()``).
     ///
     /// Reads `/health` first for the server's id, so a server that is not bb
     /// is found out before the code is spent. A proof refused once is retried
     /// with a fresh one: bb doesn't use up a code on a refused proof.
+    ///
+    /// - Parameters:
+    ///   - code: The code, 1 to 64 visible ASCII characters once trimmed. It
+    ///     lasts 10 minutes and is spent by the first redeem bb accepts.
+    ///   - origin: The server, spelled as ``DeviceAccess/origin(of:)``
+    ///     spells it.
+    ///   - label: What bb's Devices list shows for this device
+    ///     (``DeviceAccess/label(deviceName:appName:)``).
+    ///   - http: The transport. Must not follow redirects (``HTTPClient``).
+    ///   - makeKey: Makes the device key; by default
+    ///     ``DeviceKeys/make(secureEnclave:)``, a Secure Enclave key where
+    ///     there is an enclave.
+    ///   - now: The clock, for tests.
+    /// - Throws: ``DeviceAccessError``: ``DeviceAccessError/invalidCode`` for
+    ///   a wrong, expired or used code,
+    ///   ``DeviceAccessError/notSupported`` for a bb without device sign-in.
     public static func redeem(
         code: String,
         origin: String,
         label: String,
-        http: any HTTPClient = URLSessionHTTPClient(),
+        http: any HTTPClient = URLSessionHTTPClient.shared,
         makeKey: @Sendable () throws -> any DeviceSigningKey = { try DeviceKeys.make() },
         now: @Sendable () -> Date = { Date() }
     ) async throws(DeviceAccessError) -> DeviceAccess {
@@ -126,7 +194,7 @@ public actor DeviceAccessClient {
         for _ in 0..<2 {
             var request = request("POST", url, body: body)
             request.setValue(try proof(key: key, method: "POST", url: url, accessToken: nil, now: now()), forHTTPHeaderField: "DPoP")
-            (data, response) = try await send(request, http: http, secrets: [code])
+            (data, response) = try await send(request, http: http)
             guard response?.statusCode == 401, errorCode(data) == "invalid_dpop_proof" else { break }
         }
         guard let response else { throw .unreachable("no answer") }
@@ -156,17 +224,28 @@ public actor DeviceAccessClient {
     }
 
     /// Signs out an older in-page browser session on `origin` given its
-    /// cookie, read from the host's cookie store before the device's own
-    /// cookie replaces it (the owner's answer to Q8). bb's sign-out revokes
-    /// whatever credential the caller is, and a device's own browser session
-    /// stands for the device, so the cookie is first checked
-    /// (`/access/session`) and left alone when it is `deviceCredentialId`'s.
+    /// cookie: one the person made by signing in on bb's own page in the web
+    /// view, read from the web view's cookie store before the device's own
+    /// cookie replaces it, so it does not linger in bb's Devices list. bb's
+    /// sign-out revokes whatever credential the caller is, and a device's
+    /// own browser session stands for the device, so the cookie is first
+    /// checked (`/access/session`) and left alone when it is
+    /// `deviceCredentialId`'s.
+    ///
+    /// - Parameters:
+    ///   - cookieName: The cookie's name, `bb_session_<port>`.
+    ///   - value: The cookie's value. A credential: never log it.
+    ///   - origin: The server, spelled as ``DeviceAccess/origin(of:)``
+    ///     spells it.
+    ///   - deviceCredentialId: This device's ``DeviceAccess/credentialId``,
+    ///     whose own sessions are never signed out here.
+    ///   - http: The transport. Must not follow redirects (``HTTPClient``).
     public static func signOutBrowserSession(
         cookieName: String,
         value: String,
         origin: String,
         keeping deviceCredentialId: String,
-        http: any HTTPClient = URLSessionHTTPClient()
+        http: any HTTPClient = URLSessionHTTPClient.shared
     ) async throws(DeviceAccessError) -> BrowserSignOutOutcome {
         guard DeviceBrowserSession.isCookieName(cookieName), ConnectSession.isCookieValue(value) else {
             throw .invalidInput("The browser session's cookie is not bb's.")
@@ -175,7 +254,7 @@ public actor DeviceAccessClient {
 
         var check = request("GET", try url(origin: origin, path: sessionPath))
         check.setValue(cookie, forHTTPHeaderField: "Cookie")
-        let (checkData, checkResponse) = try await send(check, http: http, secrets: [value])
+        let (checkData, checkResponse) = try await send(check, http: http)
         try Self.check(checkData, checkResponse, signedIn: false)
         let session = try decodeSession(checkData)
         guard session.authenticated, session.via == "credential", let credentialId = session.credentialId else {
@@ -185,7 +264,7 @@ public actor DeviceAccessClient {
 
         var signOut = request("POST", try url(origin: origin, path: signOutPath))
         signOut.setValue(cookie, forHTTPHeaderField: "Cookie")
-        let (data, response) = try await send(signOut, http: http, secrets: [value])
+        let (data, response) = try await send(signOut, http: http)
         // Gone between the check and the sign-out: nothing left to sign out.
         if response.statusCode == 401, errorCode(data) == "unauthenticated" { return .notSignedIn }
         try Self.check(data, response, signedIn: false)
@@ -198,20 +277,38 @@ public actor DeviceAccessClient {
     /// the credential's 30-day idle end. Single-flight: callers that arrive
     /// while a renewal runs get its result. The renewed sign-in is stored
     /// before it is returned.
+    ///
+    /// - Returns: The renewed sign-in.
+    /// - Throws: ``DeviceAccessError``: ``DeviceAccessError/signedOut`` when
+    ///   bb no longer accepts the sign-in, or when the client was ended
+    ///   (``forget()``, ``signOut()``) before the call or while the renewal
+    ///   was out; ``DeviceAccessError/storage(_:)`` when the renewal worked
+    ///   and the store did not keep it.
     @discardableResult
     public func renew() async throws(DeviceAccessError) -> DeviceAccess {
-        if let renewal { return try await renewal.value.get() }
-        let task = Task { await self.performRenewal() }
-        renewal = task
-        let result = await task.value
-        renewal = nil
+        // A renewal that has finished stays in `renewal` until the caller
+        // that started it runs again, so a client ended in between must not
+        // join it and be handed its sign-in.
+        guard isActive else { throw .signedOut }
+        let result: Result<DeviceAccess, DeviceAccessError>
+        if let renewal {
+            result = await renewal.value
+        } else {
+            let task = Task { await self.performRenewal() }
+            renewal = task
+            result = await task.value
+            renewal = nil
+        }
+        // Ended while this caller waited: the renewal may have succeeded and
+        // been stored before that, but its sign-in is handed to no one.
+        guard isActive else { throw .signedOut }
         return try result.get()
     }
 
     /// Renews when the credential was last made or renewed a day ago or
-    /// more (`DeviceAccess.isIdleRenewalDue`): for every signed-in host when
-    /// the app comes to the front (Q6), so one not opened in 30 days is still
-    /// signed in. Returns whether it renewed.
+    /// more (``DeviceAccess/isIdleRenewalDue(now:interval:)``). Call it for
+    /// every signed-in server when the app comes to the front, so one not
+    /// opened in 30 days is still signed in. Returns whether it renewed.
     @discardableResult
     public func renewIfIdle(interval: TimeInterval = DeviceAccess.idleRenewalInterval) async throws(DeviceAccessError) -> Bool {
         guard access.isIdleRenewalDue(now: now(), interval: interval) else { return false }
@@ -219,8 +316,9 @@ public actor DeviceAccessClient {
         return true
     }
 
-    /// A fresh browser session for the web view (1 hour; install it with
-    /// `DeviceBrowserSession.cookie(for:)`).
+    /// A fresh browser session for a web view: one hour, never extended.
+    /// Install it with ``DeviceBrowserSession/cookie(for:)`` and mint the
+    /// next before it expires.
     public func mintBrowserSession() async throws(DeviceAccessError) -> DeviceBrowserSession {
         let (data, response) = try await signedSend("POST", path: Self.browserSessionPath)
         try Self.check(data, response)
@@ -234,7 +332,8 @@ public actor DeviceAccessClient {
         )
     }
 
-    /// Who bb takes this sign-in to be: `isSignedIn(as: access.credentialId)`
+    /// Who bb takes this sign-in to be:
+    /// ``AccessSession/isSignedIn(as:)`` with ``DeviceAccess/credentialId``
     /// confirms a fresh sign-in works before it is kept.
     public func session() async throws(DeviceAccessError) -> AccessSession {
         var retried = false
@@ -255,13 +354,15 @@ public actor DeviceAccessClient {
     }
 
     /// Signs this device out of bb: the credential, its browser sessions and
-    /// open sockets go at once, and bb's Devices list no longer shows it
-    /// (Q4: best effort before the host is forgotten). Returns whether bb no
-    /// longer accepts the sign-in, which includes one it had already let go.
+    /// open sockets go at once, and bb's Devices list no longer shows it.
+    /// Best effort, before the app removes the stored sign-in. Returns
+    /// whether bb no longer accepts the sign-in, which includes one it had
+    /// already let go.
     ///
-    /// Afterwards the client is forgotten (`forget`), also when bb couldn't
-    /// be told or wouldn't sign it out: the app removes the sign-in next (Q4).
-    /// A client already forgotten can't ask bb any more, so it answers false.
+    /// Afterwards the client is forgotten (``forget()``), also when bb
+    /// couldn't be told or wouldn't sign it out: the app removes the stored
+    /// sign-in next. A client already forgotten can't ask bb any more, so it
+    /// answers false.
     @discardableResult
     public func signOut() async throws(DeviceAccessError) -> Bool {
         defer { forget() }
@@ -285,9 +386,54 @@ public actor DeviceAccessClient {
     /// already out is dropped when it comes back (`.signedOut`), storing and
     /// returning nothing. Call it before removing the stored sign-in, so a
     /// late renewal can't write it back, nor over a newer sign-in to the
-    /// same origin. `signOut` does it too.
+    /// same origin. ``signOut()`` does it too.
     public func forget() {
         isForgotten = true
+    }
+
+    /// One request to this sign-in's server, signed in as this device: it
+    /// carries the access token (`Authorization: DPoP …`) and a fresh proof
+    /// (`DPoP`), as bb's own app sends its API requests.
+    ///
+    /// The token is renewed first when it has under a minute left, and the
+    /// request is retried once after `access_token_expired` (with a renewed
+    /// token) or `invalid_dpop_proof` (with a fresh proof). Any other answer
+    /// is returned as it came, whatever its status: read
+    /// `response.statusCode` yourself.
+    ///
+    /// ```swift
+    /// let (data, response) = try await client.send(path: "/api/v1/threads", queryItems: [
+    ///     URLQueryItem(name: "limit", value: "20"),
+    /// ])
+    /// guard response.statusCode == 200 else { … }
+    /// ```
+    ///
+    /// - Parameters:
+    ///   - method: The HTTP method. `GET` by default.
+    ///   - path: The absolute path on the server, starting with `/`, not
+    ///     percent-encoded, and with no `.` or `..` segment. The request
+    ///     always goes to the sign-in's own ``DeviceAccess/origin``.
+    ///   - queryItems: The query, if any, not percent-encoded. A literal `+`
+    ///     is sent as `%2B`, so bb reads it as a plus and not as a space. A
+    ///     proof does not cover the query.
+    ///   - body: The request's body, if any.
+    ///   - contentType: The body's `Content-Type`; JSON by default.
+    /// - Returns: The answer's body and head.
+    /// - Throws: ``DeviceAccessError``: ``DeviceAccessError/signedOut`` when
+    ///   bb no longer accepts the sign-in or the client was ended,
+    ///   ``DeviceAccessError/unreachable(_:)`` when no answer arrived (bb
+    ///   may still have acted on a request that was sent),
+    ///   ``DeviceAccessError/invalidInput(_:)`` for a path that does not
+    ///   start with `/` or has a `.` or `..` segment.
+    public func send(
+        _ method: String = "GET",
+        path: String,
+        queryItems: [URLQueryItem] = [],
+        body: Data? = nil,
+        contentType: String = "application/json"
+    ) async throws(DeviceAccessError) -> (Data, HTTPURLResponse) {
+        let url = try Self.url(origin: access.origin, path: path, queryItems: queryItems)
+        return try await signedSend(method, url: url, body: body, contentType: contentType)
     }
 
     private func signOutOnce() async throws(DeviceAccessError) -> Bool {
@@ -308,23 +454,18 @@ public actor DeviceAccessClient {
     /// (which says for sure whether the sign-in is live) and retries once.
     /// Any other answer is the caller's to read.
     private func signedSend(_ method: String, path: String) async throws(DeviceAccessError) -> (Data, HTTPURLResponse) {
+        try await signedSend(method, url: try Self.url(origin: access.origin, path: path), body: nil, contentType: "application/json")
+    }
+
+    private func signedSend(
+        _ method: String, url: URL, body: Data?, contentType: String
+    ) async throws(DeviceAccessError) -> (Data, HTTPURLResponse) {
         guard isActive else { throw .signedOut }
         if access.isAccessTokenDue(now: now()) { try await renewForRequest() }
-        let url = try Self.url(origin: access.origin, path: path)
         var renewed = false
         var freshProof = false
         while true {
-            let token = access.accessToken
-            var request = Self.request(method, url)
-            request.setValue("DPoP \(token)", forHTTPHeaderField: "Authorization")
-            request.setValue(
-                try Self.proof(key: key, method: method, url: url, accessToken: token, now: now()),
-                forHTTPHeaderField: "DPoP"
-            )
-            let (data, response) = try await Self.send(request, http: http, secrets: [token])
-            // Forgotten or signed out while the request was out: its answer
-            // is no one's any more.
-            guard isActive else { throw .signedOut }
+            let (token, data, response) = try await signedAttempt(method, url: url, body: body, contentType: contentType)
             guard response.statusCode == 401 else { return (data, response) }
             switch Self.errorCode(data) {
             case "access_token_expired" where !renewed, "device_credential_required" where !renewed:
@@ -341,6 +482,35 @@ public actor DeviceAccessClient {
                 return (data, response)
             }
         }
+    }
+
+    /// One attempt at a signed request: the token as it is now, a fresh
+    /// proof, one send. Returns the token the request carried with bb's
+    /// answer.
+    ///
+    /// The attempt checks for itself that the client is still active,
+    /// whatever its caller checked before: the caller has usually waited on
+    /// something (a renewal, an earlier attempt), and the client can be
+    /// forgotten or signed out by the time it gets here. Nothing between
+    /// that check and handing the request to the transport suspends, so a
+    /// client that is no longer active signs and sends nothing. Internal,
+    /// not private, so that check is tested apart from its callers' own.
+    func signedAttempt(
+        _ method: String, url: URL, body: Data?, contentType: String
+    ) async throws(DeviceAccessError) -> (token: String, data: Data, response: HTTPURLResponse) {
+        guard isActive else { throw .signedOut }
+        let token = access.accessToken
+        var request = Self.request(method, url, body: body, contentType: contentType)
+        request.setValue("DPoP \(token)", forHTTPHeaderField: "Authorization")
+        request.setValue(
+            try Self.proof(key: key, method: method, url: url, accessToken: token, now: now()),
+            forHTTPHeaderField: "DPoP"
+        )
+        let (data, response) = try await Self.send(request, http: http)
+        // Forgotten or signed out while the request was out: its answer is
+        // no one's any more.
+        guard isActive else { throw .signedOut }
+        return (token, data, response)
     }
 
     /// A renewal on the way to a request. One the store didn't keep still
@@ -365,7 +535,7 @@ public actor DeviceAccessClient {
                 request.setValue("DPoP \(access.accessToken)", forHTTPHeaderField: "Authorization")
                 // A renewal's proof has no `ath` (bb checks it against no token).
                 request.setValue(try Self.proof(key: key, method: "POST", url: url, accessToken: nil, now: now()), forHTTPHeaderField: "DPoP")
-                (data, response) = try await Self.send(request, http: http, secrets: [access.accessToken])
+                (data, response) = try await Self.send(request, http: http)
                 // Signed out or forgotten while the renewal was out (`signOut`,
                 // `forget`, or another call told so): never bring the sign-in
                 // back, nor store it, nor try again. Nothing below suspends, so
@@ -399,7 +569,7 @@ public actor DeviceAccessClient {
                     try store.save(renewed)
                     storageProblem = nil
                 } catch {
-                    let problem = "The renewed sign-in for \(renewed.origin) was not kept: \(errorText(error))"
+                    let problem = "The renewed sign-in for \(renewed.origin) was not kept: \(storeFailureText(error))"
                     storageProblem = problem
                     throw .storage(problem)
                 }
@@ -425,16 +595,40 @@ public actor DeviceAccessClient {
         return url
     }
 
+    /// `path`, with `queryItems`, on `origin`, for a caller's own request.
+    /// Built from parts, so nothing in the path can move the request off the
+    /// origin or start a query of its own.
+    ///
+    /// A `.` or `..` segment is refused. bb resolves them before it compares
+    /// the request's URL with the proof's `htu` (`new URL(…)` in
+    /// `verifyDpopProof`), and the proof names the path as it was sent, so
+    /// bb would refuse every such request as `invalid_dpop_proof`.
+    static func url(origin: String, path: String, queryItems: [URLQueryItem]) throws(DeviceAccessError) -> URL {
+        guard DeviceAccess.origin(of: origin) == origin, var components = URLComponents(string: origin) else {
+            throw .invalidInput("The server's address must be an http or https origin.")
+        }
+        guard path.hasPrefix("/") else { throw .invalidInput("A request's path must start with /.") }
+        guard !path.split(separator: "/", omittingEmptySubsequences: false).contains(where: { $0 == "." || $0 == ".." }) else {
+            throw .invalidInput("A request's path must not have . or .. segments.")
+        }
+        components.path = path
+        components.setQuery(queryItems)
+        guard let url = components.url, DeviceAccess.origin(of: url) == origin else {
+            throw .invalidInput("A request's path must stay on the signed-in server.")
+        }
+        return url
+    }
+
     /// A request that carries exactly the headers set on it: no cookie from
     /// any store, and a 10 s timeout.
-    static func request(_ method: String, _ url: URL, body: Data? = nil) -> URLRequest {
+    static func request(_ method: String, _ url: URL, body: Data? = nil, contentType: String = "application/json") -> URLRequest {
         var request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 10)
         request.httpMethod = method
         request.httpShouldHandleCookies = false
         request.setValue("application/json", forHTTPHeaderField: "Accept")
         if let body {
             request.httpBody = body
-            request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+            request.setValue(contentType, forHTTPHeaderField: "Content-Type")
         }
         return request
     }
@@ -447,15 +641,14 @@ public actor DeviceAccessClient {
         }
     }
 
-    /// One round trip. A transport failure's text is scrubbed of every
-    /// secret the request carried before it reaches a message.
-    static func send(_ request: URLRequest, http: any HTTPClient, secrets: [String]) async throws(DeviceAccessError) -> (Data, HTTPURLResponse) {
+    /// One round trip. A transport failure is named by its kind alone
+    /// (`transportFailureText`), never by its own text, which may quote the
+    /// request: the token, the proof, a query or a body.
+    static func send(_ request: URLRequest, http: any HTTPClient) async throws(DeviceAccessError) -> (Data, HTTPURLResponse) {
         do {
             return try await http.send(request)
         } catch {
-            var text = errorText(error)
-            for secret in secrets { text = scrubbing(secret, from: text) }
-            throw .unreachable(text)
+            throw .unreachable(transportFailureText(error))
         }
     }
 
@@ -502,7 +695,7 @@ public actor DeviceAccessClient {
 
     /// `/health` must answer `{ok: true, serverId}`; returns the id.
     static func health(origin: String, http: any HTTPClient) async throws(DeviceAccessError) -> String {
-        let (data, response) = try await send(request("GET", try url(origin: origin, path: healthPath)), http: http, secrets: [])
+        let (data, response) = try await send(request("GET", try url(origin: origin, path: healthPath)), http: http)
         try check(data, response)
         guard let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any], object["ok"] as? Bool == true else {
             throw .unreadableAnswer("/health is not {ok: true}")

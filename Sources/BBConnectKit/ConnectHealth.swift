@@ -1,8 +1,9 @@
 import Foundation
 
-/// What the bb Connect relay says about the paired server, asked when a fetch
-/// or the socket to it fails. A remote connection can fail in ways a loopback
-/// one cannot, and each is named rather than shown as the raw failure.
+/// What the bb Connect relay says about a paired server
+/// (``ConnectHealth/probe(pairing:http:)``), asked when a fetch or the socket
+/// to it fails. A remote connection can fail in ways a local one cannot, and
+/// each is named rather than shown as the raw failure.
 public enum ConnectHealthFinding: Equatable, Sendable {
     /// The relay refused the machine credential (401/403).
     case revoked
@@ -17,8 +18,8 @@ public enum ConnectHealthFinding: Equatable, Sendable {
     /// server has no boolean `live`, naming the field.
     case unreadable(String)
 
-    /// The error row for this finding, from the design's "Naming what goes
-    /// wrong" table. `.live` has none: the original error stands.
+    /// The sentence to show for this finding about the server named
+    /// `handle`. ``live`` has none: the original error stands.
     public func message(handle: String) -> String? {
         switch self {
         case .revoked:
@@ -34,27 +35,42 @@ public enum ConnectHealthFinding: Equatable, Sendable {
         }
     }
 
-    /// `.revoked`'s row. Also what a refused desktop session says
-    /// (`ConnectSession`), since the relay refuses it for the same reason.
+    /// ``revoked``'s sentence. Also what a refused desktop session says
+    /// (``ConnectSessionError/revoked(handle:)``), since the relay refuses it
+    /// for the same reason.
     public static func revokedMessage(handle: String) -> String {
         "bb Connect no longer accepts this device's pairing with \(handle). Pair again, or forget it."
     }
 }
 
-/// The `/api/connect/servers` probe. bb 0.52.0's own client for it is
+/// Asking the relay why a paired server cannot be reached: the
+/// `/api/connect/servers` probe. bb 0.52.0's own client for it is
 /// `@bb/connect-client/src/list-servers.ts`; the request, the answer's shape,
 /// and which statuses mean what are copied from there.
 public enum ConnectHealth {
     static let path = "/api/connect/servers"
-    /// The header the relay takes a pairing's credential in, on every HTTP
-    /// request to the paired server (not on a `/ws` upgrade: see
-    /// `ConnectSession`). Public so an app's own requests through the relay
-    /// can carry it.
-    public static let credentialHeader = "x-bb-connect-machine"
+    /// The header the relay takes a pairing's credential in
+    /// (``Pairing/credentialHeader``, where it is easier to find;
+    /// ``Pairing/relayHeaders`` and
+    /// ``Pairing/relayRequest(path:method:queryItems:)`` set it for you).
+    public static let credentialHeader = Pairing.credentialHeader
 
     /// Asks the paired server's relay which of the account's servers are
     /// live. Never throws: every outcome is a finding.
-    public static func probe(pairing: Pairing, http: any HTTPClient) async -> ConnectHealthFinding {
+    ///
+    /// Call it when a request or a socket to the server fails, to tell a
+    /// server that is offline or a pairing that was revoked from a network
+    /// failure:
+    ///
+    /// ```swift
+    /// let finding = await ConnectHealth.probe(pairing: pairing)
+    /// if let message = finding.message(handle: pairing.handle) {
+    ///     show(message)          // offline, revoked, unreachable, unreadable
+    /// } else {
+    ///     show(originalFailure)  // .live: the server is up; the failure is its own
+    /// }
+    /// ```
+    public static func probe(pairing: Pairing, http: any HTTPClient = URLSessionHTTPClient.shared) async -> ConnectHealthFinding {
         guard let url = serversURL(pairing.serverURL) else {
             return .unreachable("the paired server's address is not a usable URL")
         }
@@ -67,7 +83,7 @@ public enum ConnectHealth {
         do {
             (data, response) = try await http.send(request)
         } catch {
-            return .unreachable(scrubbing(pairing.credential, from: errorText(error)))
+            return .unreachable(transportFailureText(error))
         }
         switch response.statusCode {
         case 200..<300: break
@@ -146,12 +162,4 @@ public enum ConnectHealth {
         components.path = path
         return components.url
     }
-}
-
-/// `text` with every occurrence of `credential` replaced. Failure text built
-/// around a request is shown to the user, and the credential is a password:
-/// a transport error that echoes what it sent must not carry it into a row.
-func scrubbing(_ credential: String, from text: String) -> String {
-    guard !credential.isEmpty else { return text }
-    return text.replacingOccurrences(of: credential, with: Pairing.redacted)
 }

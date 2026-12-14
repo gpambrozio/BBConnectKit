@@ -21,8 +21,8 @@ import Testing
 /// Then stop the server (by its port, after checking its cwd is `$D`) and
 /// delete `$D`. The code is read from the file and never printed; no
 /// expectation here mentions a token, a cookie or a code, so a failure
-/// cannot quote one. Each step is what the spec's live check did by hand
-/// (`firstmate/data/bb-shell-device-sign-in-spec`, section 3).
+/// cannot quote one. Each step is one that was first checked by hand
+/// against bb 0.52.0 when the device sign-in client was designed.
 @Suite(.serialized)
 struct LiveDeviceAccessTests {
     static let environment = ProcessInfo.processInfo.environment
@@ -61,7 +61,7 @@ struct LiveDeviceAccessTests {
 
         // Redeem with this Mac's default key (the Secure Enclave where there is one).
         let access = try await DeviceAccessClient.redeem(
-            code: code, origin: origin, label: DeviceAccess.label(deviceName: "BBConnectKit live test"), http: http
+            code: code, origin: origin, label: DeviceAccess.label(deviceName: "live test", appName: "BBConnectKit"), http: http
         )
         #expect(access.key.kind == (SecureEnclave.isAvailable ? .secureEnclave : .software))
         #expect(!access.secureOnly)

@@ -130,7 +130,7 @@ struct ConnectHealthTests {
     func transportFailureIsUnreachable() async throws {
         let http = TransportFailureHTTPClient(URLError(.notConnectedToInternet))
         let finding = await ConnectHealth.probe(pairing: try Self.pairing(), http: http)
-        #expect(finding == .unreachable(errorText(URLError(.notConnectedToInternet))))
+        #expect(finding == .unreachable("This device is not connected to the internet."))
         #expect(await http.requests.count == 1)
     }
 
@@ -172,7 +172,7 @@ struct ConnectHealthTests {
 
     // MARK: - The credential
 
-    @Test("a transport failure that echoes the credential is scrubbed before it becomes a finding")
+    @Test("a transport failure that echoes the credential is named by its kind, not by its words")
     func credentialIsScrubbedFromTransportFailure() async throws {
         let http = TransportFailureHTTPClient(CredentialEchoingError(credential: "cred-test"))
         let finding = await ConnectHealth.probe(pairing: try Self.pairing(), http: http)
@@ -181,7 +181,7 @@ struct ConnectHealthTests {
             return
         }
         #expect(!detail.contains("cred-test"))
-        #expect(detail.contains("connection reset"))
+        #expect(detail == credentialEchoingFailureText)
         #expect(!String(describing: finding).contains("cred-test"))
         #expect(!(finding.message(handle: "mini") ?? "").contains("cred-test"))
     }

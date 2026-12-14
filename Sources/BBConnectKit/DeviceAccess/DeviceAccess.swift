@@ -4,12 +4,17 @@ import Foundation
 /// sign-in): the key it signs with, the credential bb made for that key, and
 /// the latest access token.
 ///
-/// `key` and `accessToken` are secrets. They live only here in memory and in
-/// the Keychain item; every rendering — `description`, `debugDescription`,
-/// `dump`, a `Mirror` — shows the other fields and redacts them. `Codable` is
-/// for the Keychain item alone.
+/// ``DeviceAccessClient/redeem(code:origin:label:http:makeKey:now:)`` makes
+/// one from a pairing code; a ``DeviceAccessStore`` keeps it; a
+/// ``DeviceAccessClient`` uses and renews it.
 ///
-/// Valid by construction, whether built or decoded: `origin` is an http or
+/// ``key`` and ``accessToken`` are secrets. Keep them in memory and in the
+/// Keychain item (``KeychainDeviceAccessStore``) and nowhere else; every
+/// rendering — `description`, `debugDescription`, `dump`, a `Mirror` — shows
+/// the other fields and redacts them. `Codable` is for the Keychain item
+/// alone.
+///
+/// Valid by construction, whether built or decoded: ``origin`` is an http or
 /// https origin, and every string is a header-safe token of bounded length.
 /// A stored item is never trusted to be what this library wrote, since the
 /// token and proofs it makes are sent to whatever origin it names.
@@ -19,31 +24,38 @@ import Foundation
 /// the same key (`renewDeviceToken` reads the token's `sid` and doesn't check
 /// its `exp`).
 public struct DeviceAccess: Codable, Equatable, Sendable {
-    /// The item's format. Any other is unreadable.
+    /// The stored item's format (its `v`). An item with any other is
+    /// unreadable.
     public static let formatVersion = 1
 
-    /// `scheme://host[:port]`, lowercased, the port as the user gave it: the
-    /// same spelling as bb shell's direct host id (`direct:<origin>`).
+    /// The server's origin, `scheme://host[:port]`, lowercased, with the
+    /// port as the user gave it (``origin(of:)``). It keys the stored item,
+    /// and every request this sign-in makes goes there and nowhere else.
     public let origin: String
     /// `/health`'s `serverId` when the device signed in: which bb this is,
-    /// whatever route reached it (stored for the spec's Q5; not used to key).
+    /// whatever address reached it. Not a secret, and not used to key.
     public let serverId: String
+    /// The device key, as kept in the Keychain item. A secret.
     public let key: StoredDeviceKey
     /// bb's id for the device credential, as its Devices list shows it. An
     /// id, not a secret.
     public let credentialId: String
     /// What bb lists this device as.
     public let label: String
-    /// Made over HTTPS: bb then refuses it over plain HTTP.
+    /// Made over HTTPS: bb then refuses it over plain HTTP
+    /// (``DeviceAccessError/requiresHTTPS``).
     public let secureOnly: Bool
+    /// The latest access token (`bbt_…`), good for an hour. A secret. Kept
+    /// even once expired, since a renewal presents it.
     public let accessToken: String
+    /// When bb stops taking ``accessToken`` on requests.
     public let accessTokenExpiresAt: Date
     /// When bb forgets the credential unless it is renewed first: 30 days
     /// after the last renewal.
     public let sessionExpiresAt: Date
     /// When the credential was last made or renewed. A renewal is what moves
-    /// `sessionExpiresAt`, so this is the bookkeeping for renewing idle hosts
-    /// at most daily (`isIdleRenewalDue`, the owner's answer to Q6).
+    /// ``sessionExpiresAt``, so this is the bookkeeping for renewing idle
+    /// servers at most daily (``isIdleRenewalDue(now:interval:)``).
     public let renewedAt: Date
 
     /// The longest token, id or label part accepted. Far above anything bb
@@ -53,6 +65,10 @@ public struct DeviceAccess: Codable, Equatable, Sendable {
     /// JavaScript counts a string's length.
     public static let maxLabelLength = 80
 
+    /// A sign-in from its parts, checked: throws naming the first field that
+    /// is not what a sign-in can hold (never its value).
+    /// ``DeviceAccessClient/redeem(code:origin:label:http:makeKey:now:)`` is
+    /// what makes one; this is for tests and for a store of your own.
     public init(
         origin: String,
         serverId: String,
@@ -93,8 +109,17 @@ public struct DeviceAccess: Codable, Equatable, Sendable {
     }
 
     /// `url`'s origin, `scheme://host[:port]`, lowercased, or nil unless it
-    /// is http or https with a host. Spelled as bb shell's `Host.origin(of:)`.
-    /// An IPv6 literal keeps its brackets (`http://[::1]:38886`).
+    /// is http or https with a host. An IPv6 literal keeps its brackets
+    /// (`http://[::1]:38886`), and the port stays as the URL has it: a
+    /// default port that is spelled out is kept.
+    ///
+    /// This is the spelling ``DeviceAccessClient`` takes an `origin` in:
+    /// turn the address the user typed into one with it.
+    ///
+    /// ```swift
+    /// let typed = URL(string: "http://Studio.local:38886/some/page")!
+    /// DeviceAccess.origin(of: typed)   // "http://studio.local:38886"
+    /// ```
     public static func origin(of url: URL) -> String? {
         guard let scheme = url.scheme?.lowercased(), scheme == "http" || scheme == "https",
               let host = URLComponents(url: url, resolvingAgainstBaseURL: false)?.percentEncodedHost?.lowercased(),
@@ -115,46 +140,64 @@ public struct DeviceAccess: Codable, Equatable, Sendable {
         return origin(of: url)
     }
 
-    /// Whether the access token has less than `margin` left (bb's app renews
-    /// with under 60 s left).
+    /// Whether the access token has less than `margin` left. A
+    /// ``DeviceAccessClient`` renews such a token before it sends a request,
+    /// as bb's app does.
     public func isAccessTokenDue(now: Date, margin: TimeInterval = DeviceAccess.accessTokenMargin) -> Bool {
         accessTokenExpiresAt.timeIntervalSince(now) < margin
     }
 
+    /// How much life an access token must have left to be sent as it is:
+    /// 60 seconds, as in bb's own app.
     public static let accessTokenMargin: TimeInterval = 60
 
-    /// Whether an idle host's credential should be renewed now: it was last
-    /// renewed `interval` ago or more, or the device's clock went back past
-    /// it. The owner's answer to Q6: every signed-in direct host is renewed
-    /// when the app comes to the front, at most daily.
+    /// Whether an idle server's credential should be renewed now: it was
+    /// last renewed `interval` ago or more, or the device's clock went back
+    /// past it. bb forgets a credential 30 days after its last renewal, so
+    /// renewing every signed-in server when the app comes to the front, at
+    /// most daily, keeps one that is rarely opened signed in
+    /// (``DeviceAccessClient/renewIfIdle(interval:)``).
     public func isIdleRenewalDue(now: Date, interval: TimeInterval = DeviceAccess.idleRenewalInterval) -> Bool {
         now.timeIntervalSince(renewedAt) >= interval || now < renewedAt
     }
 
+    /// How long a sign-in is left alone before an idle renewal: one day.
     public static let idleRenewalInterval: TimeInterval = 24 * 60 * 60
 
     // MARK: - The label
 
-    /// What bb's Devices list shows for this device: `<device name> · bb
-    /// shell` (the owner's answer to Q7; the same label push subscriptions
-    /// use), the name shortened to fit bb's 80, and just `bb shell` without
-    /// a name.
-    public static func label(deviceName: String) -> String {
-        let name = deviceName.trimmingCharacters(in: .whitespacesAndNewlines)
-            .filter { !$0.unicodeScalars.contains(where: isControl) }
-        guard !name.isEmpty else { return appName }
-        var kept = ""
-        let room = maxLabelLength - labelSuffix.utf16.count
-        for character in name {
-            guard kept.utf16.count + String(character).utf16.count <= room else { break }
-            kept.append(character)
+    /// A label for bb's Devices list: `<device name> · <app name>`, as
+    /// `Ana's iPhone · MyApp`. The device's name is shortened so the whole
+    /// fits bb's 80 UTF-16 units; control characters are dropped from both;
+    /// with no device name the label is the app's name alone, and with no
+    /// app name the device's alone.
+    ///
+    /// ```swift
+    /// let label = DeviceAccess.label(deviceName: UIDevice.current.name, appName: "MyApp")
+    /// ```
+    ///
+    /// - Returns: A label
+    ///   ``DeviceAccessClient/redeem(code:origin:label:http:makeKey:now:)``
+    ///   accepts, or an empty string when both names are blank.
+    public static func label(deviceName: String, appName: String) -> String {
+        func clean(_ text: String, limit: Int) -> String {
+            var kept = ""
+            var units = 0
+            let visible = text.trimmingCharacters(in: .whitespacesAndNewlines)
+                .filter { !$0.unicodeScalars.contains(where: isControl) }
+            for character in visible {
+                units += character.utf16.count
+                guard units <= limit else { break }
+                kept.append(character)
+            }
+            return kept.trimmingCharacters(in: .whitespacesAndNewlines)
         }
-        let trimmed = kept.trimmingCharacters(in: .whitespacesAndNewlines)
-        return trimmed.isEmpty ? appName : trimmed + labelSuffix
+        let app = clean(appName, limit: maxLabelLength)
+        guard !app.isEmpty else { return clean(deviceName, limit: maxLabelLength) }
+        let suffix = " · " + app
+        let name = clean(deviceName, limit: maxLabelLength - suffix.utf16.count)
+        return name.isEmpty ? app : name + suffix
     }
-
-    static let appName = "bb shell"
-    static let labelSuffix = " · bb shell"
 
     // MARK: - Checks
 
@@ -182,6 +225,9 @@ public struct DeviceAccess: Codable, Equatable, Sendable {
         case accessToken, accessTokenExpiresAt, sessionExpiresAt, renewedAt
     }
 
+    /// Decodes a stored sign-in through the same checks as the memberwise
+    /// initializer, after checking its ``formatVersion``. A failure is a
+    /// `DecodingError` that names the field, never its value.
     public init(from decoder: any Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
         guard try container.decode(Int.self, forKey: .v) == Self.formatVersion else {
@@ -206,6 +252,8 @@ public struct DeviceAccess: Codable, Equatable, Sendable {
         }
     }
 
+    /// Encodes the sign-in for its Keychain item, secrets included: encode
+    /// one only to store it.
     public func encode(to encoder: any Encoder) throws {
         var container = encoder.container(keyedBy: CodingKeys.self)
         try container.encode(Self.formatVersion, forKey: .v)
@@ -224,11 +272,18 @@ public struct DeviceAccess: Codable, Equatable, Sendable {
 
 /// Which field made a device access invalid. Messages name the field only.
 public enum DeviceAccessValidationError: MessageError, Equatable, Sendable {
+    /// The origin is not `scheme://host[:port]` with http or https.
     case origin
+    /// The server id is not a header-safe token.
     case serverId
+    /// The stored key is empty.
     case key
+    /// The credential id is not a header-safe token.
     case credentialId
+    /// The label is empty, over 80 UTF-16 units, has surrounding space, or
+    /// holds a control character.
     case label
+    /// The access token is not a bb device token (`bbt_…`).
     case accessToken
 
     public var message: String {
@@ -244,14 +299,18 @@ public enum DeviceAccessValidationError: MessageError, Equatable, Sendable {
 }
 
 extension DeviceAccess: CustomStringConvertible, CustomDebugStringConvertible, CustomReflectable {
+    /// The sign-in with its key and access token redacted.
     public var description: String {
         "DeviceAccess(origin: \(origin), serverId: \(serverId), key: \(key), credentialId: \(credentialId), "
             + "label: \(label), secureOnly: \(secureOnly), accessToken: \(Pairing.redacted), "
             + "accessTokenExpiresAt: \(accessTokenExpiresAt), sessionExpiresAt: \(sessionExpiresAt), renewedAt: \(renewedAt))"
     }
 
+    /// The same as ``description``: the secrets are redacted here too.
     public var debugDescription: String { description }
 
+    /// A mirror whose `key` and `accessToken` children are redacted, so
+    /// `dump` and test failures do not show them.
     public var customMirror: Mirror {
         Mirror(self, children: [
             "origin": origin,

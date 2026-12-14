@@ -50,6 +50,12 @@ public actor DeviceAccessClient {
     /// renewal itself worked and the sign-in in memory is current, so
     /// requests carry on; the app reports this (the stored token is older
     /// but still renews, since bb renews from an older token).
+    ///
+    /// The sentence names the origin and the kind of failure. It has
+    /// ``KeychainDeviceAccessStoreError``'s own message, which names an
+    /// `OSStatus`; any other store's error is named by its type and code
+    /// alone, never by its own text, which could quote the sign-in it was
+    /// given to save.
     public private(set) var storageProblem: String?
     /// Ended here by `forget` or `signOut`, whatever bb answered.
     public private(set) var isForgotten = false
@@ -271,13 +277,31 @@ public actor DeviceAccessClient {
     /// the credential's 30-day idle end. Single-flight: callers that arrive
     /// while a renewal runs get its result. The renewed sign-in is stored
     /// before it is returned.
+    ///
+    /// - Returns: The renewed sign-in.
+    /// - Throws: ``DeviceAccessError``: ``DeviceAccessError/signedOut`` when
+    ///   bb no longer accepts the sign-in, or when the client was ended
+    ///   (``forget()``, ``signOut()``) before the call or while the renewal
+    ///   was out; ``DeviceAccessError/storage(_:)`` when the renewal worked
+    ///   and the store did not keep it.
     @discardableResult
     public func renew() async throws(DeviceAccessError) -> DeviceAccess {
-        if let renewal { return try await renewal.value.get() }
-        let task = Task { await self.performRenewal() }
-        renewal = task
-        let result = await task.value
-        renewal = nil
+        // A renewal that has finished stays in `renewal` until the caller
+        // that started it runs again, so a client ended in between must not
+        // join it and be handed its sign-in.
+        guard isActive else { throw .signedOut }
+        let result: Result<DeviceAccess, DeviceAccessError>
+        if let renewal {
+            result = await renewal.value
+        } else {
+            let task = Task { await self.performRenewal() }
+            renewal = task
+            result = await task.value
+            renewal = nil
+        }
+        // Ended while this caller waited: the renewal may have succeeded and
+        // been stored before that, but its sign-in is handed to no one.
+        guard isActive else { throw .signedOut }
         return try result.get()
     }
 
@@ -532,7 +556,7 @@ public actor DeviceAccessClient {
                     try store.save(renewed)
                     storageProblem = nil
                 } catch {
-                    let problem = "The renewed sign-in for \(renewed.origin) was not kept: \(errorText(error))"
+                    let problem = "The renewed sign-in for \(renewed.origin) was not kept: \(storeFailureText(error))"
                     storageProblem = problem
                     throw .storage(problem)
                 }

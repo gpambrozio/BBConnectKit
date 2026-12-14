@@ -26,6 +26,13 @@ public struct StoredDeviceAccesses: Equatable, Sendable {
 /// without the Keychain. A ``DeviceAccessClient`` writes every renewed
 /// sign-in to the store it was given. Methods are synchronous and may block
 /// on the Keychain.
+///
+/// A store is handed the sign-in itself, token and key, so what its `save`
+/// throws is not trusted with words: when a client's renewal is not kept,
+/// ``DeviceAccessError/storage(_:)`` and
+/// ``DeviceAccessClient/storageProblem`` name your error by its type (or a
+/// system error domain) and its code only. Log the error's own text where
+/// you throw it, if you need it.
 public protocol DeviceAccessStore: Sendable {
     /// Every stored sign-in, and the origin of every item that could not be read.
     func loadAll() throws -> StoredDeviceAccesses
@@ -151,4 +158,21 @@ public struct KeychainDeviceAccessStore: DeviceAccessStore {
             throw .status(error.status, operation: error.operation)
         }
     }
+}
+
+/// What to say about a store that did not keep a sign-in.
+///
+/// ``KeychainDeviceAccessStoreError`` is the kit's own and says what it
+/// says: an `OSStatus`, the system's sentence for it, and what was being
+/// done. Any other error is a custom store's, and that store was handed the
+/// sign-in to save, token and key: a database or a coder can quote what it
+/// was given in its error. So such an error is named by its code and by its
+/// type, or by its domain when that is one of the system's, and its own
+/// text is not used.
+func storeFailureText(_ error: any Error) -> String {
+    if let error = error as? KeychainDeviceAccessStoreError { return error.message }
+    let nsError = error as NSError
+    let systemDomains = [NSCocoaErrorDomain, NSPOSIXErrorDomain, NSOSStatusErrorDomain]
+    let kind = systemDomains.contains(nsError.domain) ? nsError.domain : String(describing: type(of: error))
+    return "the store failed (\(kind), code \(nsError.code))."
 }

@@ -299,8 +299,76 @@ struct DeviceAccessClientTests {
         let (client, _) = try Self.client(http, store: store)
         let result = await Self.result { () throws(DeviceAccessError) in try await client.renew() }
         guard case .failure(.storage(let message)) = result else { Issue.record("not a storage error"); return }
-        #expect(message.contains("disk full"))
+        // The store's error is named by its type and code; its own text
+        // ("disk full") is not used.
+        #expect(message == Self.notKept)
+        #expect(await client.storageProblem == Self.notKept)
         #expect(await client.access.accessToken == Self.renewedToken)
+    }
+
+    /// What a renewal says when `FakeDeviceAccessStore` refuses to save.
+    static let notKept = "The renewed sign-in for \(F.origin) was not kept: the store failed (Failure, code 1)."
+
+    @Test(
+        "a custom store's error that quotes the sign-in it was given reaches neither the error nor storageProblem",
+        arguments: EchoingDeviceAccessStore.Shape.allCases
+    )
+    func storeFailureEchoesNothing(shape: EchoingDeviceAccessStore.Shape) async throws {
+        let http = ScriptedHTTPClient()
+        await http.answer("/api/v1/access/token", Self.renewed)
+        let access = try F.access()
+        let client = try DeviceAccessClient(access: access, store: EchoingDeviceAccessStore(shape: shape), http: http, now: { F.now })
+
+        let result = await Self.result { () throws(DeviceAccessError) in try await client.renew() }
+        guard case .failure(let error) = result, case .storage(let detail) = error else {
+            Issue.record("not a storage error")
+            return
+        }
+        let problem = try #require(await client.storageProblem)
+        let renewed = await client.access
+        let row = String(decoding: try JSONEncoder().encode(renewed), as: UTF8.self)
+        let secrets = [EchoingDeviceAccessStore.marker, Self.renewedToken, F.token, row, "could not write"]
+        // Booleans only: a failure here must not print what leaked.
+        let shown = everyRendering(of: error) + "\n" + problem
+        let leaked = secrets.contains { shown.contains($0) }
+        #expect(!leaked)
+        // Both say the same thing, and what they say is the kit's own words.
+        #expect(detail == problem)
+        let named = problem.hasPrefix("The renewed sign-in for \(F.origin) was not kept: the store failed (")
+        #expect(named)
+        // The renewal itself worked.
+        #expect(renewed.accessToken == Self.renewedToken)
+    }
+
+    @Test("each kind of custom store error is named by its type and code")
+    func storeFailureNames() {
+        #expect(storeFailureText(EchoingDeviceAccessStore.EchoedMessage(message: "x")) == "the store failed (EchoedMessage, code 1).")
+        #expect(storeFailureText(NSError(domain: "SQLite", code: 19, userInfo: [NSLocalizedDescriptionKey: "x"])) == "the store failed (NSError, code 19).")
+        // A system domain is named: the code means nothing without it.
+        #expect(storeFailureText(CocoaError(.fileWriteOutOfSpace)) == "the store failed (NSCocoaErrorDomain, code 640).")
+        #expect(storeFailureText(POSIXError(.ENOSPC)) == "the store failed (NSPOSIXErrorDomain, code 28).")
+        #expect(storeFailureText(EchoingDeviceAccessStore.EchoedPayload.constraintFailed("x")) == "the store failed (EchoedPayload, code 0).")
+    }
+
+    @Test("the Keychain store's own error keeps its message: an OSStatus and what was being done")
+    func keychainStoreFailureIsKept() async throws {
+        struct LockedKeychainStore: DeviceAccessStore {
+            static let failure = KeychainDeviceAccessStoreError.status(errSecInteractionNotAllowed, operation: .save)
+            func loadAll() throws -> StoredDeviceAccesses { StoredDeviceAccesses() }
+            func load(origin: String) throws -> DeviceAccess? { nil }
+            func save(_ access: DeviceAccess) throws { throw Self.failure }
+            func delete(origin: String) throws {}
+        }
+        let http = ScriptedHTTPClient()
+        await http.answer("/api/v1/access/token", Self.renewed)
+        let client = try DeviceAccessClient(access: try F.access(), store: LockedKeychainStore(), http: http, now: { F.now })
+
+        let result = await Self.result { () throws(DeviceAccessError) in try await client.renew() }
+        let expected = "The renewed sign-in for \(F.origin) was not kept: \(LockedKeychainStore.failure.message)"
+        #expect(expected.contains("Could not save a device sign-in in the Keychain"))
+        #expect(expected.contains("(OSStatus \(errSecInteractionNotAllowed))"))
+        #expect(result == .failure(.storage(expected)))
+        #expect(await client.storageProblem == expected)
     }
 
     @Test("renewIfIdle renews a day after the last renewal, and not before (Q6)")
@@ -631,7 +699,7 @@ struct DeviceAccessClientTests {
         store.failSave("disk full")
         let (client, _) = try Self.client(http, store: store, tokenExpiresAt: F.now.addingTimeInterval(30))
         _ = try await client.mintBrowserSession()
-        #expect(await client.storageProblem?.contains("disk full") == true)
+        #expect(await client.storageProblem == Self.notKept)
         let mint = try #require(await http.requests.last)
         #expect(mint.value(forHTTPHeaderField: "Authorization") == "DPoP \(Self.renewedToken)")
         store.failSave(nil)

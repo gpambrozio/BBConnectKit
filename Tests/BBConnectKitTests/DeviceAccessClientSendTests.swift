@@ -305,6 +305,59 @@ struct DeviceAccessClientSendTests {
         #expect(await http.paths == ["/api/v1/threads", "/api/v1/access/token"])
     }
 
+    @Test("a renewal asked for after the client is forgotten returns no sign-in, though a finished one is still held")
+    func forgottenThenRenewed() async throws {
+        let http = ScriptedHTTPClient()
+        await http.answer("/api/v1/access/token", C.renewed)
+        let store = FakeDeviceAccessStore()
+        let (client, _) = try C.client(http, store: store)
+
+        // The renewal's last step, on the client's actor, stores the new
+        // sign-in and opens the gate. That queues the forgetting, and a
+        // second renewal straight after it, ahead of the first caller: the
+        // finished renewal is still the client's current one until that
+        // caller runs again.
+        let gate = Gate()
+        let late = Task { await client.forgetThenRenew(when: gate) }
+        await gate.armed()
+        store.onSave { gate.open() }
+
+        let first = await C.result { () throws(DeviceAccessError) in try await client.renew() }
+        let second = await late.value
+
+        // Neither the caller that started the renewal nor the one that
+        // asked after the forgetting is handed the renewed sign-in.
+        #expect(first == .failure(.signedOut))
+        #expect(second == .failure(.signedOut))
+        // One renewal went out and was stored before the client was
+        // forgotten; the second call made no request.
+        #expect(await http.paths == ["/api/v1/access/token"])
+        #expect(store.saveCount == 1)
+    }
+
+    @Test("callers sharing a renewal get no sign-in when the client is forgotten as it finishes")
+    func forgottenAsSharedRenewalFinishes() async throws {
+        let http = ScriptedHTTPClient()
+        await http.answer("/api/v1/access/token", C.renewed)
+        await http.setDelay(.milliseconds(100))
+        let store = FakeDeviceAccessStore()
+        let (client, _) = try C.client(http, store: store)
+        let gate = Gate()
+        let forgetting = Task { await client.forget(when: gate) }
+        await gate.armed()
+        store.onSave { gate.open() }
+
+        async let first = C.result { () throws(DeviceAccessError) in try await client.renew() }
+        async let second = C.result { () throws(DeviceAccessError) in try await client.renew() }
+        let (a, b) = await (first, second)
+        await forgetting.value
+
+        #expect(a == .failure(.signedOut))
+        #expect(b == .failure(.signedOut))
+        #expect(await http.paths == ["/api/v1/access/token"])
+        #expect(store.saveCount == 1)
+    }
+
     @Test(
         "a path with a . or .. segment is refused before any request: bb would resolve it and refuse the proof",
         arguments: ["/api/./v1/threads", "/api/../v1/threads", "/.", "/..", "/api/v1/..", "/./api", "/..//evil.example", "/a/b/../../c"]
@@ -408,5 +461,17 @@ extension DeviceAccessClient {
     func forget(when gate: Gate) async {
         await withCheckedContinuation { gate.arm($0) }
         forget()
+    }
+
+    /// Forgets the client as soon as `gate` opens and asks for a renewal
+    /// straight after, with nothing else running on the actor in between.
+    func forgetThenRenew(when gate: Gate) async -> Result<DeviceAccess, DeviceAccessError> {
+        await withCheckedContinuation { gate.arm($0) }
+        forget()
+        do throws(DeviceAccessError) {
+            return .success(try await renew())
+        } catch {
+            return .failure(error)
+        }
     }
 }

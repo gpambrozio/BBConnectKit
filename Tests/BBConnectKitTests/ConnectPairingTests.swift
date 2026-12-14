@@ -128,7 +128,7 @@ struct ConnectPairingTests {
         (String(repeating: "😀", count: 70), String(repeating: "😀", count: 64)),
         // é as e + combining accent is one character of two units.
         (String(repeating: "a", count: 127) + "e\u{301}", String(repeating: "a", count: 127)),
-    ])
+    ] as [(String, String)]) // Spelled out: Swift 6.1 cannot infer this literal's type in reasonable time.
     func redeemTrimsName(name: String, expected: String) async throws {
         let body = try await sentBody(deviceName: name)
         let sent = try #require(body["deviceName"] as? String)

@@ -59,8 +59,9 @@ public final class StandInBB: @unchecked Sendable {
     /// A one-time pairing code, as `bb access pair` or bb's Devices page
     /// would show one.
     public func makePairingCode() -> String {
-        let raw = ProofCheck.random(bytes: 8).uppercased().filter { $0.isLetter || $0.isNumber }
-        let code = String(raw.prefix(5)) + "-" + String(raw.dropFirst(5).prefix(5))
+        let alphabet = Array("ABCDEFGHJKLMNPQRSTUVWXYZ23456789")
+        let half = { String((0..<5).map { _ in alphabet[Int.random(in: 0..<alphabet.count)] }) }
+        let code = half() + "-" + half()
         lock.withLock { _ = codes.insert(code) }
         return code
     }
@@ -182,9 +183,12 @@ public final class StandInBB: @unchecked Sendable {
     }
 
     private func mintBrowserSession(_ request: HTTPRequest) -> HTTPResponse {
-        guard case .device(let id) = caller(request) else {
-            if case .anonymous(let problem) = caller(request), let problem { return Self.error(401, problem) }
-            return Self.error(401, "device_credential_required")
+        // Only a device mints one: a browser session cannot mint another.
+        let id: String
+        switch caller(request) {
+        case .device(let device): id = device
+        case .browser, .anonymous(problem: nil): return Self.error(401, "device_credential_required")
+        case .anonymous(problem: let problem?): return Self.error(401, problem)
         }
         let value = "bbs_" + ProofCheck.random(bytes: 24)
         let expiresAt = Date().addingTimeInterval(Self.browserSessionLifetime)

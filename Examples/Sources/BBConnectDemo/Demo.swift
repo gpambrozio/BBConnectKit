@@ -49,6 +49,15 @@ func note(_ text: String) {
     print("    \(text)")
 }
 
+/// The threads in bb's answer to `GET /api/v1/threads`: a top-level JSON
+/// array of objects. Anything else is a failure, not an empty list.
+func threadList(_ data: Data) throws -> [[String: Any]] {
+    guard let threads = try? JSONSerialization.jsonObject(with: data) as? [[String: Any]] else {
+        throw DemoFailure(message: "Expected bb's thread list, a JSON array of objects.")
+    }
+    return threads
+}
+
 /// The walkthroughs check themselves, so running the demo in CI is a test.
 func expect(_ condition: Bool, _ what: String) throws {
     guard condition else { throw DemoFailure(message: "Expected \(what).") }

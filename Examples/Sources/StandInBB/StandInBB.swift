@@ -6,8 +6,9 @@ import Foundation
 /// It listens on 127.0.0.1, on a port the system picks, and answers the
 /// routes BBConnectKit's device sign-in uses — `/health` and
 /// `/api/v1/access/*` — in the shapes bb sends, checking every DPoP proof
-/// the way bb does. It also answers one made-up API route, `/api/v1/threads`,
-/// to have something to ask once signed in.
+/// the way bb does. It also answers one of bb's API routes,
+/// `GET /api/v1/threads`, with two made-up threads in bb's shape (a
+/// top-level array), to have something to ask once signed in.
 ///
 /// It is **not bb**: it runs nothing, keeps everything in memory, and every
 /// token, code and id it hands out is random and worthless anywhere else.
@@ -33,6 +34,12 @@ public final class StandInBB: @unchecked Sendable {
         var expiresAt: Date
         var browserSessions: [String: Date] = [:]
     }
+
+    /// What `GET /api/v1/threads` lists here. Made up.
+    public static let threads: [[String: String]] = [
+        ["id": "thr_demo_1", "title": "A thread on the stand-in bb"],
+        ["id": "thr_demo_2", "title": "Another one"],
+    ]
 
     static let accessTokenLifetime: TimeInterval = 3600
     static let credentialLifetime: TimeInterval = 30 * 24 * 3600
@@ -115,10 +122,8 @@ public final class StandInBB: @unchecked Sendable {
             return signOut(request)
         case ("GET", "/api/v1/threads"):
             if case .anonymous(let problem) = caller(request) { return refusal(problem) }
-            return .json(200, ["threads": [
-                ["id": "thr_demo_1", "title": "A thread on the stand-in bb"],
-                ["id": "thr_demo_2", "title": "Another one"],
-            ]])
+            // bb answers a top-level array (`threadListResponseSchema`).
+            return .json(200, array: Self.threads)
         default:
             return Self.error(404, "not_found")
         }

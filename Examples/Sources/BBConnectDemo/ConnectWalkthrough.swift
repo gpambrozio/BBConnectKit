@@ -54,7 +54,9 @@ func connectWalkthrough() async throws {
     }
     let (data, response) = try await relay.send(request)
     try expect(response.statusCode == 200, "the relay to answer 200, not \(response.statusCode)")
-    note("GET \(request.url?.absoluteString ?? "") → \(response.statusCode), \(data.count) bytes")
+    let threads = try threadList(data)
+    try expect(threads.count == StandInRelay.threadCount, "the \(StandInRelay.threadCount) thread the stand-in lists, not \(threads.count)")
+    note("GET \(request.url?.absoluteString ?? "") → \(response.statusCode), \(threads.count) thread")
 
     step("A web view or a WebSocket needs a desktop session instead of the header.")
     let mintedAt = Date()

@@ -20,6 +20,12 @@ struct HTTPResponse: Sendable {
         let body = (try? JSONSerialization.data(withJSONObject: object, options: [.sortedKeys])) ?? Data("{}".utf8)
         return HTTPResponse(status: status, body: body)
     }
+
+    /// An answer whose body is a top-level JSON array.
+    static func json(_ status: Int = 200, array: [Any]) -> HTTPResponse {
+        let body = (try? JSONSerialization.data(withJSONObject: array, options: [.sortedKeys])) ?? Data("[]".utf8)
+        return HTTPResponse(status: status, body: body)
+    }
 }
 
 /// A tiny HTTP/1.1 server for the demo: plain BSD sockets, bound to

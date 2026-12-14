@@ -58,7 +58,8 @@ func deviceSignInWalkthrough() async throws {
     step("Ask bb something, signed in as this device.")
     let (data, response) = try await client.send(path: "/api/v1/threads", queryItems: [URLQueryItem(name: "limit", value: "20")])
     try expect(response.statusCode == 200, "the signed request to be answered 200, not \(response.statusCode)")
-    let threads = (try JSONSerialization.jsonObject(with: data) as? [String: Any])?["threads"] as? [[String: Any]] ?? []
+    let threads = try threadList(data)
+    try expect(threads.count == StandInBB.threads.count, "the \(StandInBB.threads.count) threads the stand-in lists, not \(threads.count)")
     note("GET /api/v1/threads → \(response.statusCode), \(threads.count) threads")
 
     step("The same request without the sign-in is refused.")

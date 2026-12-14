@@ -46,6 +46,9 @@ public actor StandInRelay: HTTPClient {
         credentials.removeAll()
     }
 
+    /// How many threads `GET /api/v1/threads` lists on the paired server. Made up.
+    public static let threadCount = 1
+
     /// What the dashboard would list: each paired device's name.
     public var pairedDeviceNames: [String] { deviceNames }
 
@@ -84,7 +87,8 @@ public actor StandInRelay: HTTPClient {
             return (200, #"{"servers":[{"handle":"\#(handle)","live":\#(live)}]}"#)
         case ("GET", "/api/v1/threads"):
             guard live else { return (502, #"{"error":"server-offline"}"#) }
-            return (200, #"{"threads":[{"id":"thr_demo_1","title":"A thread on the stand-in bb"}]}"#)
+            // bb answers a top-level array (`threadListResponseSchema`).
+            return (200, #"[{"id":"thr_demo_1","title":"A thread on the stand-in bb"}]"#)
         default:
             return (404, #"{"error":"not-found"}"#)
         }

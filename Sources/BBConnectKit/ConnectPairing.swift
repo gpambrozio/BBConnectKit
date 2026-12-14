@@ -33,8 +33,11 @@ public enum ConnectPairingError: MessageError, Equatable, Sendable {
     /// which, by the kind of failure. When no answer arrived the outcome is
     /// not known: the request may never have left, or getbb.app may have
     /// spent the code and paired a device whose credential was lost with the
-    /// answer. A retry that then gets ``alreadyUsed`` means the latter, and
-    /// the stray device is removed at getbb.app/dashboard.
+    /// answer. A retry that then gets ``alreadyUsed`` shows only that the
+    /// code is spent: not who spent it, nor that a device was paired, since
+    /// getbb.app spends a code before it adds the device. The person checks
+    /// getbb.app/dashboard for a new device with this device's name, and
+    /// removes it there if one is listed.
     case unreachable(String)
     /// getbb.app refused the code for another reason.
     case refused
@@ -208,7 +211,8 @@ public enum ConnectPairing {
     ///   ``ConnectPairingError/unreadableAnswer``, and after
     ///   ``ConnectPairingError/unreachable(_:)`` when no answer arrived, the
     ///   code may have been spent and a device paired whose credential this
-    ///   app never got: it is removed at getbb.app/dashboard.
+    ///   app never got. Trying the code again does not settle it; the
+    ///   dashboard at getbb.app does, and a stray device is removed there.
     public static func redeem(
         code: String,
         deviceName name: String? = nil,

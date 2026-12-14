@@ -117,7 +117,8 @@ public enum ConnectSession {
         /// two pairings must never share a cookie store: the second cookie
         /// would replace the first, and the first web view would then send
         /// the other pairing's session. Give each pairing's web view its own
-        /// `WKWebsiteDataStore`, made before the web view is:
+        /// `WKWebsiteDataStore`, made before the web view is, and remove
+        /// that store when the pairing is forgotten or replaced:
         ///
         /// ```swift
         /// let configuration = WKWebViewConfiguration()

@@ -63,19 +63,26 @@ Two outcomes leave it unknown whether the code was spent:
 
 - ``ConnectPairingError/unreachable(_:)`` when no answer arrived. The request
   may never have left the device, in which case the same code still works.
-  Or getbb.app may have received it, paired a device and spent the code, and
-  only the answer was lost, with the credential in it. Trying the same code
-  again is the way to find out: a pairing means the first try never arrived,
-  and ``ConnectPairingError/alreadyUsed`` means it did.
+  Or getbb.app may have received it and spent the code, and only the answer
+  was lost, with the credential in it.
 - ``ConnectPairingError/unreadableAnswer``: getbb.app answered a success your
   app could not read.
 
-In both, the account may now list a device whose credential your app never
-got. It is harmless but takes a machine slot until the person removes it at
-getbb.app/dashboard, and they need a new code to pair. The message of
-``ConnectPairingError/unreadableAnswer`` says so; after an
-``ConnectPairingError/alreadyUsed`` that follows an unreachable try, say it
-yourself.
+Trying the same code again tells you less than it seems to. A pairing means
+the first try never arrived. ``ConnectPairingError/alreadyUsed`` means only
+that the code has been spent. It does not say who spent it: the first try,
+or anyone else who had the code. Nor does it say that a device was paired:
+getbb.app spends a code before it adds the device, so a spent code can have
+no device behind it.
+
+The dashboard is what settles it. After either outcome, and after an
+``ConnectPairingError/alreadyUsed`` that follows one, ask the person to look
+at getbb.app/dashboard for a new device with the name you passed as
+`deviceName`. If one is listed, your app never got its credential: it is
+harmless, but it takes a machine slot until they remove it there. Either way
+they need a new code to pair. The message of
+``ConnectPairingError/unreadableAnswer`` says to check the dashboard; in the
+other cases, say it yourself.
 
 ### Keep it
 
@@ -155,7 +162,7 @@ another, so do not use it for more than one pairing. Choose the pairing's
 store before you make its web view, and use that store for that pairing only:
 
 ```swift
-/// One website data store per pairing, for as long as the app runs.
+/// One website data store per pairing, for as long as the pairing lasts.
 @MainActor
 final class PairingDataStores {
     private var stores: [String: WKWebsiteDataStore] = [:]
@@ -167,15 +174,30 @@ final class PairingDataStores {
         stores[pairing.handle] = store
         return store
     }
+
+    /// Retires a pairing's store. Call it when the pairing is forgotten,
+    /// and before a new pairing for the same handle gets a web view.
+    func removeDataStore(forHandle handle: String) async {
+        guard let store = stores.removeValue(forKey: handle) else { return }
+        await store.removeData(ofTypes: WKWebsiteDataStore.allWebsiteDataTypes(), modifiedSince: .distantPast)
+    }
 }
 ```
+
+A store belongs to one pairing, not to one handle. When a pairing is
+forgotten, or replaced by a new pairing with the same handle (the person
+paired again after a revocation, or another account now has that name),
+close its web view and call `removeDataStore(forHandle:)` before the new
+pairing gets a view. A store left in the registry would hand the new pairing
+the old one's session cookie and whatever bb's page kept in local storage.
+<doc:PairingWithBBConnect#Forget-a-pairing> shows the order.
 
 To keep bb's page state between launches, use
 `WKWebsiteDataStore(forIdentifier:)` with a `UUID` you save for each pairing,
 and remove that store (`WKWebsiteDataStore.remove(forIdentifier:)`) when the
-pairing is forgotten. A WebSocket dialed with
-``ConnectSession/dialHeaders(pairing:http:)`` carries its cookie as a header
-and uses no store.
+pairing is forgotten or replaced; a new pairing gets a new `UUID`. A
+WebSocket dialed with ``ConnectSession/dialHeaders(pairing:http:)`` carries
+its cookie as a header and uses no store.
 
 ### Say why a server cannot be reached
 
@@ -198,11 +220,20 @@ case .unreadable:  break   // an answer the kit cannot read
 
 ```swift
 try store.delete(handle: pairing.handle)
+
+// The pairing's web view goes, then the website data it kept.
+webView.removeFromSuperview()
+await dataStores.removeDataStore(forHandle: pairing.handle)
 ```
 
-Deleting the stored item makes the app forget the server. It does not remove
-the device from the bb Connect account: the person does that at
-getbb.app/dashboard, which also revokes the credential.
+Deleting the stored item makes the app forget the server. Retiring the web
+view and its data store (`dataStores` is the `PairingDataStores` above)
+removes the session cookie and bb's page state, so a later pairing with the
+same handle starts clean. Do the same two steps before you save a new
+pairing over an old one with the same handle.
+
+Forgetting does not remove the device from the bb Connect account: the
+person does that at getbb.app/dashboard, which also revokes the credential.
 
 ### Moving from one pairing to several
 

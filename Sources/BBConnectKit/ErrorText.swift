@@ -2,10 +2,17 @@ import Foundation
 
 /// An error that carries the sentence an app should show for it.
 ///
-/// Every error BBConnectKit throws conforms, and its ``message`` is written
-/// to be shown to the person using the app: it says what went wrong and what
-/// to do next, and never contains a credential, a token, a cookie's value, a
-/// code, or a server's raw answer.
+/// Every error BBConnectKit's own operations throw conforms (pairing,
+/// sessions, health, device sign-in, the Keychain stores), and its
+/// ``message`` is written to be shown to the person using the app: it says
+/// what went wrong and what to do next, and never contains a credential, a
+/// token, a cookie's value, a code, or a server's raw answer.
+///
+/// Not every error that comes out of the kit is one of these. A request you
+/// send yourself through an ``HTTPClient`` throws the transport's own error
+/// (a `URLError` from ``URLSessionHTTPClient``), and a store of your own
+/// throws yours, so a `catch` for `MessageError` alone misses them.
+/// ``errorText(_:)`` gives a sentence for any error.
 ///
 /// `MessageError` refines `LocalizedError`, and ``message`` is its
 /// `errorDescription`, so `error.localizedDescription` is the same sentence.

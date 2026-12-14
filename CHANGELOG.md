@@ -58,6 +58,15 @@ session cookie built for a web view says `SameSite=Lax`, as the relay's own does
   writes from the failure's error domain and code (for example "The request timed out."), or
   from its type's name. Before, it was the failure's own description with known secrets
   scrubbed out, which could still carry whatever else a transport quoted from the request.
+- **A store's failure is named, not quoted.** When a renewed device sign-in is not kept,
+  `DeviceAccessError.storage` and `DeviceAccessClient.storageProblem` carry
+  `KeychainDeviceAccessStoreError`'s message as before, and name any other store's error by its
+  type (or a system error domain) and code: "the store failed (SQLiteError, code 19)." Before,
+  they carried that error's own text, and a store is handed the sign-in it fails to save.
+- **`DeviceAccessClient.renew()` returns nothing to a client that was ended.** After `forget()`
+  or `signOut()` it throws `signedOut`, also for a renewal that had already succeeded and been
+  stored when the client was ended, and for every caller sharing that renewal. Before, a renewal
+  that finished just ahead of `forget()` could still hand its sign-in to a caller.
 - `ConnectPairingError.foreignApex` carries the refused apex as its scheme, host and port alone,
   or `another service` when it is not an http or https URL with a plain host name, instead of
   the scanned payload's text.
@@ -90,9 +99,11 @@ session cookie built for a web view says `SameSite=Lax`, as the relay's own does
   plain `catch`; `error` in it is already a `ConnectPairingError`. A `do` that also calls
   something else that throws is unaffected.
 - **Code that compares a failure's detail.** The detail of an `unreachable` or `failed` error is
-  now the kit's own sentence (see Changed), and `foreignApex` carries a sanitized apex. Tests
-  that compared either with a transport error's text or with a payload's text need the new
-  values.
+  now the kit's own sentence (see Changed), `foreignApex` carries a sanitized apex, and
+  `storage` names a custom store's error by type and code. Tests that compared any of them with
+  a transport error's text, a payload's text or a store error's text need the new values.
+- **A custom `DeviceAccessStore` whose error text you showed.** `storageProblem` no longer
+  repeats it. Log or show the error where your store throws it.
 
 ## 0.2.0 (2026-12-13)
 

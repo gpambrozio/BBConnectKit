@@ -75,7 +75,8 @@ if let request = pairing.relayRequest(path: "/api/v1/threads") {
 // A web view or a WebSocket needs a desktop session instead of the header. Every pairing's
 // session cookie has the same name, domain and path, so give each pairing's web view a website
 // data store of its own, made before the web view. In a shared store (WebKit's default one
-// included) a second pairing's session would replace the first's.
+// included) a second pairing's session would replace the first's. Drop the store with the
+// pairing: a new pairing gets a new one.
 let configuration = WKWebViewConfiguration()
 configuration.websiteDataStore = .nonPersistent()   // or WKWebsiteDataStore(forIdentifier:), one id per pairing
 let webView = WKWebView(frame: .zero, configuration: configuration)

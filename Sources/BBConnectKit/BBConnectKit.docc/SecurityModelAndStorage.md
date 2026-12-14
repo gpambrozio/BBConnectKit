@@ -44,9 +44,27 @@ outside the macro and expect the Boolean (<doc:TestingYourIntegration>).
 
 ### Error messages carry no secrets
 
-Every error the kit throws is a ``MessageError``. A message is built from a
-status code, one of bb's error codes, or a field's name; never from a
-server's answer, which on success holds the very credential being fetched.
+Every error the kit's own operations throw (pairing, sessions, health,
+device sign-in, the Keychain stores) is a ``MessageError``. A message is
+built from a status code, one of bb's error codes, or a field's name; never
+from a server's answer, which on success holds the very credential being
+fetched.
+
+Two kinds of error are not the kit's, and it promises nothing about their
+text. A request you send yourself through an ``HTTPClient``, such as one
+from ``Pairing/relayRequest(path:method:queryItems:)``, throws whatever the
+transport throws: a `URLError` from ``URLSessionHTTPClient``, which a
+`catch` for ``MessageError`` alone does not catch. And a ``PairingStore`` or
+``DeviceAccessStore`` of your own throws your own errors. ``errorText(_:)``
+gives a sentence for any of them, in that error's own words.
+
+When a renewed device sign-in is not kept, the store's error is named and
+not quoted: ``KeychainDeviceAccessStoreError`` keeps its message, which
+names an `OSStatus`, and any other store's error appears in
+``DeviceAccessError/storage(_:)`` and
+``DeviceAccessClient/storageProblem`` as its type and code only. The store
+was handed the sign-in to save, and a database's or a coder's error can
+quote what it was given.
 
 A request that gets no answer is described by the kind of failure alone: a
 sentence the kit writes from the failure's error domain and code ("The
@@ -166,8 +184,11 @@ Nothing is written anywhere else: no file, no `UserDefaults`, no cache.
   and a signed-out device (``DeviceAccessError/signedOut``) but never deletes
   a stored item itself.
 - **Web view cookies.** A session cookie installed in a web view's data store
-  lives there, outside the Keychain. Use a non-persistent store, or remove
-  the store when the server is forgotten.
+  lives there, outside the Keychain, along with what bb's page keeps in
+  local storage. Remove a pairing's data store when the pairing is forgotten
+  or replaced, a non-persistent one too: kept for the life of the app, it
+  would hand the next pairing with that handle the old session
+  (<doc:PairingWithBBConnect>).
 - **One cookie store per pairing.** Every bb Connect session cookie has the
   same name and domain, so two pairings in one web view data store overwrite
   each other's session. Give each pairing its own store

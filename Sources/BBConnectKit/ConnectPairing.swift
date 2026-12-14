@@ -55,9 +55,9 @@ public enum ConnectPairingError: MessageError, Equatable, Sendable {
 /// Pairing with a remote bb through bb Connect: turning a one-time machine
 /// code into this device's own ``Pairing``, as bb's mobile app does.
 ///
-/// The person makes a machine code on the computer that runs bb (bb's
-/// settings show it as text and as a QR code; `bb connect machine-code`
-/// prints it) and pastes or scans it into your app:
+/// The person makes a machine code on the computer that runs bb (bb shows
+/// one as text and as a QR code; `bb connect machine-code` prints one) and
+/// pastes or scans it into your app:
 ///
 /// ```swift
 /// let code = try ConnectPairing.parseInput(pasted)

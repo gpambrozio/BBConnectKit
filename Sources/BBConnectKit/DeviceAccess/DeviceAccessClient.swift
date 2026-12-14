@@ -116,8 +116,10 @@ public actor DeviceAccessClient {
     /// }
     /// ```
     ///
-    /// - Parameter origin: The server, spelled as
-    ///   ``DeviceAccess/origin(of:)`` spells it.
+    /// - Parameters:
+    ///   - origin: The server, spelled as ``DeviceAccess/origin(of:)``
+    ///     spells it.
+    ///   - http: The transport. Must not follow redirects (``HTTPClient``).
     public static func probe(origin: String, http: any HTTPClient = URLSessionHTTPClient.shared) async throws(DeviceAccessError) -> AccessProbe {
         let url = try url(origin: origin, path: sessionPath)
         let (data, response) = try await send(request("GET", url), http: http, secrets: [])

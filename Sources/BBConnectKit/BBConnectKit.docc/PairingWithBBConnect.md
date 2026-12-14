@@ -1,0 +1,155 @@
+# Pairing with bb Connect
+
+Redeem a machine code for a pairing, keep it in the Keychain, and reach the
+paired bb through the relay.
+
+## Overview
+
+bb Connect is bb's relay: a bb signed in to a bb Connect account is reachable at
+`https://<handle>.getbb.app`, and each device that may reach it holds a
+*pairing* — a machine id and a machine credential that the relay checks on
+every request. BBConnectKit does what bb's own mobile app does to get and use
+one.
+
+### Get a machine code into the app
+
+The person makes a machine code on the computer that runs bb: bb shows one as
+text and as a QR code, and `bb connect machine-code` prints one. A code lasts
+10 minutes and works once.
+
+Whatever they paste or scan, hand it to ``ConnectPairing/parseInput(_:)``. It
+takes a bare code, the JSON payload bb's QR code carries, or a link with a
+`code` query item, and refuses a payload that names any apex but getbb.app, so
+a code is never sent anywhere else:
+
+```swift
+let code: String
+do {
+    code = try ConnectPairing.parseInput(pastedOrScanned)
+} catch {
+    show(error.message)   // "That has no machine code in it."
+    return
+}
+```
+
+Nothing is sent by parsing.
+
+### Redeem it
+
+```swift
+let pairing = try await ConnectPairing.redeem(code: code, deviceName: deviceName)
+```
+
+``ConnectPairing/redeem(code:deviceName:http:)`` posts the code to getbb.app
+and returns a ``Pairing``:
+
+- ``Pairing/handle`` — the server's name under getbb.app, to show the person
+  and to key the stored item.
+- ``Pairing/serverURL`` — `https://<handle>.getbb.app`.
+- ``Pairing/machineId`` — this device's id in the getbb.app dashboard.
+- ``Pairing/credential`` — the machine credential. A password: see
+  <doc:SecurityModelAndStorage>.
+
+Pass a `deviceName`. It is what the dashboard at getbb.app lists the device
+as, and without one the row has nothing to tell it apart.
+
+The redeem can fail in ways worth telling apart
+(``ConnectPairingError``): the code ``ConnectPairingError/expired`` or was
+``ConnectPairingError/alreadyUsed``, the account has no free slot
+(``ConnectPairingError/machineLimit``), or getbb.app was
+``ConnectPairingError/unreachable(_:)`` — in which case the code is unspent and
+the same one can be tried again. After
+``ConnectPairingError/unreadableAnswer`` the code may have been spent without
+your app getting a pairing; the message tells the person to check the
+dashboard.
+
+### Keep it
+
+```swift
+let store = KeychainPairingStore(service: "com.example.myapp.pairings")
+try store.save(pairing)
+
+// At launch:
+let stored = try store.loadAll()
+for pairing in stored.pairings { … }
+for handle in stored.unreadableHandles { … }   // offer to forget these
+```
+
+A ``KeychainPairingStore`` keeps one item per handle, so an app can be paired
+with several bbs. ``StoredPairings/unreadableHandles`` names items that no
+longer read as a pairing for their handle; they never hide the readable ones.
+To share pairings between an app and its extensions, pass an `accessGroup`.
+
+### Make requests through the relay
+
+The relay takes the credential in the `x-bb-connect-machine` header on every
+HTTP request to the paired server.
+``Pairing/relayRequest(path:method:queryItems:)`` builds such a request:
+
+```swift
+guard let request = pairing.relayRequest(path: "/api/v1/threads") else { return }
+let (data, response) = try await URLSessionHTTPClient.shared.send(request)
+```
+
+Send it with ``URLSessionHTTPClient`` or another ``HTTPClient`` that never
+follows redirects: the request carries the credential, and a followed redirect
+would carry it to whatever host the `Location` names. For a request you build
+yourself, ``Pairing/relayHeaders`` is the header to add.
+
+### Open a WebSocket or a web view
+
+The relay refuses the machine header on a WebSocket upgrade. It wants a
+*desktop session* cookie instead, minted with the credential:
+
+```swift
+// A WebSocket: mint for each dial.
+var upgrade = URLRequest(url: socketURL)   // wss://<handle>.getbb.app/ws
+for (name, value) in try await ConnectSession.dialHeaders(pairing: pairing) {
+    upgrade.setValue(value, forHTTPHeaderField: name)
+}
+
+// A web view: mint once, install the cookie, load the page.
+let minted = try await ConnectSession.mint(pairing: pairing)
+if let cookie = minted.cookie() {
+    await webView.configuration.websiteDataStore.httpCookieStore.setCookie(cookie)
+}
+webView.load(URLRequest(url: pairing.serverURL))
+```
+
+A session expires; <doc:SessionLifecycleAndRenewal> says when to mint the next
+one.
+
+### Say why a server cannot be reached
+
+When a request or a socket to a paired server fails, the raw failure rarely
+says why. ``ConnectHealth/probe(pairing:http:)`` asks the relay:
+
+```swift
+switch await ConnectHealth.probe(pairing: pairing) {
+case .live:        break   // the server is up: show the original failure
+case .offline:     break   // bb is closed or its computer is asleep
+case .revoked:     break   // the pairing was removed: pair again, or forget it
+case .unreachable: break   // getbb.app itself did not answer
+case .unreadable:  break   // an answer the kit cannot read
+}
+```
+
+``ConnectHealthFinding/message(handle:)`` has a sentence for each.
+
+### Forget a pairing
+
+```swift
+try store.delete(handle: pairing.handle)
+```
+
+Deleting the stored item makes the app forget the server. It does not remove
+the device from the bb Connect account: the person does that at
+getbb.app/dashboard, which also revokes the credential.
+
+### Moving from one pairing to several
+
+An app that used to keep a single pairing under a fixed Keychain account can
+move it into a ``KeychainPairingStore`` once, at launch, with
+``KeychainPairingStore/migrateSingleAccountItem(service:account:)``. It moves
+one item within the store's access group and throws a
+``KeychainMigrationConflict``, touching nothing, when it would have to guess.

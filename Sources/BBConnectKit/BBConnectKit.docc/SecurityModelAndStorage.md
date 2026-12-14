@@ -1,0 +1,162 @@
+# Security model and storage
+
+What BBConnectKit treats as a secret, how it keeps each one from leaking, and
+what is left to your app.
+
+## Overview
+
+A bb server runs commands on someone's computer. Whatever lets a device reach
+one is a password, and the kit is written so that mishandling one takes
+effort.
+
+### What is a secret
+
+| Secret | Held by | Why it matters |
+| --- | --- | --- |
+| Machine credential | ``Pairing/credential`` | The relay accepts it for a paired server until it is revoked |
+| Desktop session | ``ConnectSession/Minted/value`` | Stands for the machine credential for up to 7 days |
+| Device key | ``DeviceAccess/key`` | Signs every proof; whoever has it and a token is the device |
+| Access token | ``DeviceAccess/accessToken`` | Presented with each request and each renewal |
+| Browser session | ``DeviceBrowserSession/value`` | A bearer cookie for bb's page, for one hour |
+| Codes | What the person typed | A machine code or pairing code is a credential until it is spent |
+
+Ids are not secrets: a pairing's handle and machine id, a sign-in's origin,
+server id, credential id and label.
+
+### Secrets do not print
+
+Every type that holds a secret conforms to `CustomStringConvertible`,
+`CustomDebugStringConvertible` and `CustomReflectable`, and shows
+``Redaction/placeholder`` in the secret's place. `print`, string
+interpolation, `dump`, the debugger's summary, and a failed test expectation
+all show `<redacted>`:
+
+```swift
+print(pairing)
+// Pairing(serverURL: https://studio.getbb.app, handle: studio, machineId: m_123, credential: <redacted>)
+```
+
+Reading the property itself (`pairing.credential`) still gives the value.
+Never pass that to a logger, an analytics event or an error message. In a
+test, read a secret into a local before comparing it: a failed expectation
+prints its operands.
+
+### Error messages carry no secrets
+
+Every error the kit throws is a ``MessageError``. A message is built from a
+status code, one of bb's error codes, or a field's name; never from a
+server's answer, which on success holds the very credential being fetched.
+Where a transport error could echo what was sent, its text is scrubbed of
+the credential, token, cookie or code the request carried before it reaches a
+message. ``Redaction`` is the same scrubbing for your app's own messages.
+
+### Credentials go to one place only
+
+- **bb Connect.** The apex is fixed at getbb.app (``ConnectPairing/apex``). A
+  pasted payload naming another apex is refused before anything is sent, and
+  a redeemed pairing whose server is not exactly `https://<label>.getbb.app`
+  is refused. A ``Pairing`` cannot be built or decoded with any other server,
+  so a machine credential cannot be aimed elsewhere by editing a stored item.
+- **Device sign-in.** A ``DeviceAccess`` names one origin, and every request
+  its client makes is built on that origin. A path given to
+  ``DeviceAccessClient/send(_:path:queryItems:body:contentType:)`` cannot
+  move a request off it.
+- **Stored items are not trusted.** An item is decoded through the same
+  validation as a new value and must name the handle or origin it is stored
+  under. One that does not is reported as unreadable and never used.
+
+### The transport keeps nothing and follows nothing
+
+``URLSessionHTTPClient`` uses an ephemeral session: no disk cache, no cookie
+store, no cookies sent. It never follows a redirect. A followed redirect
+re-sends the request's headers — the machine credential, or a token and its
+proof — to whatever host the `Location` names, so a 3xx is handed back as the
+answer, and every caller in the kit treats it as a refusal.
+
+If you supply your own ``HTTPClient``, it must do the same.
+
+### Device keys and proofs
+
+Device sign-in binds the credential to a P-256 key the device makes at
+sign-in (``DeviceKeys/make(secureEnclave:)``):
+
+- Where the device has a Secure Enclave, the key is made there
+  (``SecureEnclaveDeviceKey``). Its private half cannot be exported; what the
+  Keychain item holds is a blob only that device's enclave can use. The key
+  is usable after the device's first unlock, with no biometric prompt: every
+  request is signed, so a prompt per request would not work.
+- Where there is no enclave, a software key is used (``SoftwareDeviceKey``),
+  and its private scalar is in the Keychain item. A device that has an
+  enclave but fails to make a key there throws; it does not quietly fall
+  back.
+
+Each request gets its own ``DPoP`` proof: an ES256-signed JWT naming the
+method, the URL, the time, a unique id, and a hash of the access token. bb
+refuses a proof it has seen before, one for another method or URL, and one
+more than five minutes from its clock. A token captured in transit cannot be
+used without the key.
+
+The browser session is different: it is a bearer cookie, because a web view
+cannot sign requests. That is why bb limits it to an hour and ties it to the
+device that minted it.
+
+### Plain HTTP
+
+Device sign-in is for servers reached by their own address, which is often
+`http://` on a local network. Over plain HTTP anyone on the path can read
+the traffic, including a browser-session cookie. bb marks a credential made
+over HTTPS as ``DeviceAccess/secureOnly`` and refuses it over HTTP
+(``DeviceAccessError/requiresHTTPS``); the kit sets the cookie's `Secure`
+flag only over HTTPS. Prefer HTTPS where the server offers it. bb Connect is
+always HTTPS.
+
+### Where things are stored
+
+``KeychainPairingStore`` and ``KeychainDeviceAccessStore`` keep each pairing
+or sign-in as one generic-password item:
+
+| | Pairings | Device sign-ins |
+| --- | --- | --- |
+| Service | Yours, such as `com.example.myapp.pairings` | Yours, such as `com.example.myapp.devices` |
+| Account | The handle | The origin |
+| Data | The JSON-encoded ``Pairing`` | The JSON-encoded ``DeviceAccess`` |
+| Accessibility | `AfterFirstUnlockThisDeviceOnly` | `AfterFirstUnlockThisDeviceOnly` |
+
+- **This device only.** Items are never synced to iCloud Keychain and never
+  restored to another device. An enclave key would not work elsewhere anyway.
+- **After first unlock.** Items can be read in the background once the device
+  has been unlocked since boot, so a renewal or a push handler works with the
+  screen locked.
+- **Access groups.** Pass an `accessGroup` to share items between an app and
+  its extensions. It must be in the app's `keychain-access-groups`
+  entitlement, with the team prefix; without the entitlement the Keychain
+  answers `errSecMissingEntitlement` (-34018).
+- **macOS.** Without an access group, items go to the login keychain, which
+  an unsigned or ad-hoc-signed build can use. That keychain ignores the
+  accessibility attribute: an item there is not synced, but Migration
+  Assistant does carry it to a new Mac. With an access group, items go to
+  the data protection keychain, as on iOS.
+- **Replaced, never updated.** Saving over an item deletes it and adds a new
+  one, so an item never inherits the access list of one the store did not
+  create.
+- **Listing reads no secrets.** ``PairingStore/handles()`` lists items from
+  their attributes alone, so an item whose data cannot be read can still be
+  removed.
+
+Nothing is written anywhere else: no file, no `UserDefaults`, no cache.
+
+### What is left to your app
+
+- **Do not log secrets.** The kit cannot stop `logger.info("\(pairing.credential)")`.
+- **Remove what is revoked.** The kit reports a revoked pairing
+  (``ConnectHealthFinding/revoked``, ``ConnectSessionError/revoked(handle:)``)
+  and a signed-out device (``DeviceAccessError/signedOut``) but never deletes
+  a stored item itself.
+- **Web view cookies.** A session cookie installed in a web view's data store
+  lives there, outside the Keychain. Use a non-persistent store, or remove
+  the store when the server is forgotten.
+- **Gate the app if you need to.** Items are readable whenever the app runs
+  after first unlock. An app that wants Face ID before it shows a server adds
+  that itself.
+- **The endpoints are bb's.** The kit is unofficial and follows routes bb
+  does not document. Pin an exact version and test before moving the pin.

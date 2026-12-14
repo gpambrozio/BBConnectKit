@@ -21,8 +21,9 @@ final class FakeDeviceAccessStore: DeviceAccessStore, @unchecked Sendable {
 
     func failSave(_ message: String?) { lock.withLock { saveFailure = message.map(Failure.init) } }
 
-    /// Runs `hook` at the end of every save, on the caller's thread: for a
-    /// client's renewal, on the client's own actor, as its last step.
+    /// Runs `hook` at the end of every save, synchronously in the caller:
+    /// for a client's renewal, on the client's own actor, as the renewal's
+    /// last step.
     func onSave(_ hook: @escaping @Sendable () -> Void) { lock.withLock { saveHook = hook } }
 
     var saveCount: Int { lock.withLock { saves } }

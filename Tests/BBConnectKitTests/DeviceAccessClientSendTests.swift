@@ -262,20 +262,13 @@ struct DeviceAccessClientSendTests {
         await http.answer("/api/v1/threads", status: 201, "{}")
         let store = FakeDeviceAccessStore()
         let (client, _) = try C.client(http, store: store, tokenExpiresAt: F.now.addingTimeInterval(59))
-
-        // Something else forgets the client the moment the renewal is done:
-        // the renewal's last step, on the client's actor, is to store the
-        // new sign-in, and that opens the gate. The forgetting is then
-        // queued on the actor ahead of the write that waits for the renewal.
-        let gate = Gate()
-        let forgetting = Task { await client.forget(when: gate) }
-        await gate.armed()
-        store.onSave { gate.open() }
+        // The client is forgotten the moment its renewal is stored: after
+        // the renewal has succeeded, before the write waiting on it runs.
+        store.onSave { client.forgetOnItsOwnActor() }
 
         let result = await C.result { () throws(DeviceAccessError) in
             try await client.send("POST", path: "/api/v1/threads", body: Data(#"{"title":"x"}"#.utf8)).1.statusCode
         }
-        await forgetting.value
 
         #expect(result == .failure(.signedOut))
         // The renewal went out and was stored; the write never left.
@@ -291,42 +284,36 @@ struct DeviceAccessClientSendTests {
         await http.answer("/api/v1/access/token", C.renewed)
         let store = FakeDeviceAccessStore()
         let (client, _) = try C.client(http, store: store)
-        let gate = Gate()
-        let forgetting = Task { await client.forget(when: gate) }
-        await gate.armed()
-        store.onSave { gate.open() }
+        store.onSave { client.forgetOnItsOwnActor() }
 
         let result = await C.result { () throws(DeviceAccessError) in
             try await client.send("POST", path: "/api/v1/threads", body: Data("{}".utf8)).1.statusCode
         }
-        await forgetting.value
 
         #expect(result == .failure(.signedOut))
         #expect(await http.paths == ["/api/v1/threads", "/api/v1/access/token"])
     }
 
-    @Test("a renewal asked for after the client is forgotten returns no sign-in, though a finished one is still held")
+    @Test("a renewal that succeeded hands its sign-in to no one once the client is forgotten: not to its caller, not to a later one")
     func forgottenThenRenewed() async throws {
         let http = ScriptedHTTPClient()
         await http.answer("/api/v1/access/token", C.renewed)
         let store = FakeDeviceAccessStore()
         let (client, _) = try C.client(http, store: store)
 
-        // The renewal's last step, on the client's actor, stores the new
-        // sign-in and opens the gate. That queues the forgetting, and a
-        // second renewal straight after it, ahead of the first caller: the
-        // finished renewal is still the client's current one until that
-        // caller runs again.
-        let gate = Gate()
-        let late = Task { await client.forgetThenRenew(when: gate) }
-        await gate.armed()
-        store.onSave { gate.open() }
+        // The client is forgotten the moment its renewal is stored, and a
+        // second renewal is asked for straight after. The finished renewal
+        // is still the client's current one until the first caller runs
+        // again, so the second call can find it there to join.
+        let late = LateTask<Result<DeviceAccess, DeviceAccessError>>()
+        store.onSave {
+            client.forgetOnItsOwnActor()
+            late.start { await C.result { () throws(DeviceAccessError) in try await client.renew() } }
+        }
 
         let first = await C.result { () throws(DeviceAccessError) in try await client.renew() }
-        let second = await late.value
+        let second = try #require(await late.value)
 
-        // Neither the caller that started the renewal nor the one that
-        // asked after the forgetting is handed the renewed sign-in.
         #expect(first == .failure(.signedOut))
         #expect(second == .failure(.signedOut))
         // One renewal went out and was stored before the client was
@@ -342,15 +329,11 @@ struct DeviceAccessClientSendTests {
         await http.setDelay(.milliseconds(100))
         let store = FakeDeviceAccessStore()
         let (client, _) = try C.client(http, store: store)
-        let gate = Gate()
-        let forgetting = Task { await client.forget(when: gate) }
-        await gate.armed()
-        store.onSave { gate.open() }
+        store.onSave { client.forgetOnItsOwnActor() }
 
         async let first = C.result { () throws(DeviceAccessError) in try await client.renew() }
         async let second = C.result { () throws(DeviceAccessError) in try await client.renew() }
         let (a, b) = await (first, second)
-        await forgetting.value
 
         #expect(a == .failure(.signedOut))
         #expect(b == .failure(.signedOut))
@@ -422,56 +405,33 @@ struct DeviceAccessClientSendTests {
     }
 }
 
-/// A gate a test opens from anywhere, synchronously.
-final class Gate: @unchecked Sendable {
-    private let lock = NSLock()
-    private var continuation: CheckedContinuation<Void, Never>?
-    private var isOpen = false
-
-    /// Called by whoever waits at the gate, with what resumes it.
-    func arm(_ continuation: CheckedContinuation<Void, Never>) {
-        let open = lock.withLock {
-            if !isOpen { self.continuation = continuation }
-            return isOpen
-        }
-        if open { continuation.resume() }
-    }
-
-    /// Returns once someone is waiting at the gate.
-    func armed() async {
-        while lock.withLock({ continuation == nil && !isOpen }) { await Task.yield() }
-    }
-
-    /// Lets the waiter through. Resuming it queues it on its own executor
-    /// before this returns.
-    func open() {
-        let waiting = lock.withLock {
-            isOpen = true
-            defer { continuation = nil }
-            return continuation
-        }
-        waiting?.resume()
+extension DeviceAccessClient {
+    /// Forgets the client from code that is already running on the client's
+    /// own actor without being isolated to it: a store's `save`, which a
+    /// renewal calls as its last step. The forgetting then happens at that
+    /// exact point, with no scheduling in between: after the renewal has
+    /// succeeded and been stored, and before anything waiting on it runs.
+    /// Traps when called from anywhere else.
+    nonisolated func forgetOnItsOwnActor() {
+        assumeIsolated { $0.forget() }
     }
 }
 
-extension DeviceAccessClient {
-    /// Forgets the client as soon as `gate` opens. It waits on the client's
-    /// own actor, so opening the gate queues the forgetting there at once,
-    /// ahead of anything queued on the actor afterwards.
-    func forget(when gate: Gate) async {
-        await withCheckedContinuation { gate.arm($0) }
-        forget()
+/// A task started from synchronous code, for a test to wait for.
+final class LateTask<Value: Sendable>: @unchecked Sendable {
+    private let lock = NSLock()
+    private var task: Task<Value, Never>?
+
+    func start(_ operation: @escaping @Sendable () async -> Value) {
+        let task = Task { await operation() }
+        lock.withLock { self.task = task }
     }
 
-    /// Forgets the client as soon as `gate` opens and asks for a renewal
-    /// straight after, with nothing else running on the actor in between.
-    func forgetThenRenew(when gate: Gate) async -> Result<DeviceAccess, DeviceAccessError> {
-        await withCheckedContinuation { gate.arm($0) }
-        forget()
-        do throws(DeviceAccessError) {
-            return .success(try await renew())
-        } catch {
-            return .failure(error)
+    /// The task's result, or nil when it was never started.
+    var value: Value? {
+        get async {
+            guard let task = lock.withLock({ self.task }) else { return nil }
+            return await task.value
         }
     }
 }

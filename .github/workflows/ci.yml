@@ -1,0 +1,112 @@
+name: CI
+
+# Builds and tests the package on every platform Package.swift declares,
+# builds the documentation, and runs the example. It needs no secrets and
+# publishes nothing.
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  macos:
+    name: macOS (${{ matrix.name }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # The image's default Xcode: the newest stable one.
+          - name: current Xcode
+            os: macos-26
+            xcode: ""
+          # Swift 6.1, the oldest toolchain Package.swift allows.
+          - name: Xcode 16.3, Swift 6.1
+            os: macos-15
+            xcode: /Applications/Xcode_16.3.app
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Select Xcode
+        if: matrix.xcode != ''
+        run: sudo xcode-select --switch "${{ matrix.xcode }}"
+      - name: Toolchain
+        run: |
+          xcodebuild -version
+          swift --version
+      - name: Build
+        run: swift build --build-tests
+      - name: Test
+        run: swift test
+      - name: Build the example
+        run: swift build --package-path Examples
+      - name: Run the example
+        # Talks only to stand-ins in process and on 127.0.0.1; exits non-zero
+        # when a step of the walkthrough does not go as written.
+        run: swift run --package-path Examples bbconnect-demo
+
+  ios:
+    name: iOS simulator
+    runs-on: macos-26
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Toolchain
+        run: xcodebuild -version
+      - name: Pick an iPhone simulator
+        id: simulator
+        run: |
+          # The image's simulators change with each Xcode, so take an iPhone
+          # on the newest iOS runtime it has rather than naming one.
+          udid=$(xcrun simctl list devices available --json | jq -r '
+            [.devices | to_entries[]
+              | select(.key | test("SimRuntime\\.iOS-")) | .key as $runtime
+              | .value[] | select(.name | startswith("iPhone"))
+              | {runtime: $runtime, name, udid}]
+            | sort_by(.runtime | [scan("[0-9]+") | tonumber]) | last | .udid // empty')
+          if [ -z "$udid" ]; then
+            echo "::error::This image has no iPhone simulator."
+            xcrun simctl list devices available
+            exit 1
+          fi
+          xcrun simctl list devices available | grep "$udid"
+          echo "udid=$udid" >> "$GITHUB_OUTPUT"
+      - name: Test
+        run: |
+          xcodebuild test \
+            -scheme BBConnectKit \
+            -destination "platform=iOS Simulator,id=${{ steps.simulator.outputs.udid }}" \
+            -derivedDataPath .build/xcode \
+            -parallel-testing-enabled NO
+
+  docs:
+    name: Documentation
+    runs-on: macos-26
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Toolchain
+        run: xcodebuild -version
+      - name: Build the documentation
+        # Warnings are errors: an undocumented parameter or a link to a
+        # symbol that no longer exists fails the build.
+        run: |
+          xcodebuild docbuild \
+            -scheme BBConnectKit \
+            -destination 'generic/platform=macOS' \
+            -derivedDataPath .build/xcode \
+            OTHER_DOCC_FLAGS=--warnings-as-errors

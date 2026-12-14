@@ -107,15 +107,26 @@ public enum ConnectSession {
         }
 
         /// The cookie for a web view's store, as the relay itself would set
-        /// it: ``ConnectSession/cookieName`` on
-        /// ``ConnectSession/cookieDomain``, path `/`, `Secure`, `HttpOnly`
-        /// (the page's scripts never read it), expiring at
-        /// ``expiry(mintedAt:)``.
+        /// it (`desktopSessionSetCookie` in bb's
+        /// `apps/connect/src/desktop-session.ts`):
+        /// ``ConnectSession/cookieName`` on ``ConnectSession/cookieDomain``,
+        /// path `/`, `Secure`, `HttpOnly` (the page's scripts never read
+        /// it), `SameSite=Lax`, expiring at ``expiry(mintedAt:)``.
+        ///
+        /// Every pairing's cookie has this same name, domain and path, so
+        /// two pairings must never share a cookie store: the second cookie
+        /// would replace the first, and the first web view would then send
+        /// the other pairing's session. Give each pairing's web view its own
+        /// `WKWebsiteDataStore`, made before the web view is:
         ///
         /// ```swift
+        /// let configuration = WKWebViewConfiguration()
+        /// configuration.websiteDataStore = dataStore(for: pairing)   // one per pairing, never `.default()`
+        /// let webView = WKWebView(frame: .zero, configuration: configuration)
+        ///
         /// let minted = try await ConnectSession.mint(pairing: pairing)
         /// if let cookie = minted.cookie() {
-        ///     await webView.configuration.websiteDataStore.httpCookieStore.setCookie(cookie)
+        ///     await configuration.websiteDataStore.httpCookieStore.setCookie(cookie)
         /// }
         /// webView.load(URLRequest(url: pairing.serverURL))
         /// ```
@@ -131,6 +142,7 @@ public enum ConnectSession {
                 .path: "/",
                 .secure: "TRUE",
                 .expires: expiry(mintedAt: mintedAt),
+                .sameSitePolicy: HTTPCookieStringPolicy.sameSiteLax,
                 HTTPCookiePropertyKey("HttpOnly"): "TRUE",
             ])
         }
@@ -165,7 +177,7 @@ public enum ConnectSession {
         do {
             (data, response) = try await http.send(request)
         } catch {
-            throw .failed(scrubbing(pairing.credential, from: errorText(error)))
+            throw .failed(transportFailureText(error))
         }
         switch response.statusCode {
         case 200..<300: break

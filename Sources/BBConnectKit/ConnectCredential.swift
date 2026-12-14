@@ -118,14 +118,15 @@ public extension Pairing {
     ///   - path: The absolute path on the server, starting with `/`, not
     ///     percent-encoded.
     ///   - method: The HTTP method. `GET` by default.
-    ///   - queryItems: The query, if any.
+    ///   - queryItems: The query, if any, not percent-encoded. A literal `+`
+    ///     is sent as `%2B`, so bb reads it as a plus and not as a space.
     /// - Returns: The request, or nil when `path` does not start with `/`.
     func relayRequest(path: String, method: String = "GET", queryItems: [URLQueryItem] = []) -> URLRequest? {
         guard path.hasPrefix("/"), var components = URLComponents(url: serverURL, resolvingAgainstBaseURL: false) else {
             return nil
         }
         components.path = path
-        components.queryItems = queryItems.isEmpty ? nil : queryItems
+        components.setQuery(queryItems)
         // The origin never moves, whatever the path holds.
         guard let url = components.url, url.host() == serverURL.host(), url.scheme == serverURL.scheme, url.port == nil else {
             return nil

@@ -12,6 +12,7 @@ final class FakeDeviceAccessStore: DeviceAccessStore, @unchecked Sendable {
     private let lock = NSLock()
     private var stored: [String: DeviceAccess] = [:]
     private var saveFailure: Failure?
+    private var saveHook: (@Sendable () -> Void)?
     private(set) var saves = 0
 
     init(_ accesses: [DeviceAccess] = []) {
@@ -19,6 +20,10 @@ final class FakeDeviceAccessStore: DeviceAccessStore, @unchecked Sendable {
     }
 
     func failSave(_ message: String?) { lock.withLock { saveFailure = message.map(Failure.init) } }
+
+    /// Runs `hook` at the end of every save, on the caller's thread: for a
+    /// client's renewal, on the client's own actor, as its last step.
+    func onSave(_ hook: @escaping @Sendable () -> Void) { lock.withLock { saveHook = hook } }
 
     var saveCount: Int { lock.withLock { saves } }
 
@@ -31,11 +36,13 @@ final class FakeDeviceAccessStore: DeviceAccessStore, @unchecked Sendable {
     }
 
     func save(_ access: DeviceAccess) throws {
-        try lock.withLock {
+        let hook = try lock.withLock {
             if let saveFailure { throw saveFailure }
             saves += 1
             stored[access.origin] = access
+            return saveHook
         }
+        hook?()
     }
 
     func delete(origin: String) throws {

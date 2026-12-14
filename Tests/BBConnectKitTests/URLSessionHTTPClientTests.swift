@@ -13,6 +13,10 @@ struct URLSessionHTTPClientTests {
         #expect(configuration.httpShouldSetCookies == false)
         #expect(configuration.httpCookieAcceptPolicy == .never)
         #expect(configuration.requestCachePolicy == .reloadIgnoringLocalCacheData)
+        // No cache to write to either: the policy alone only stops reads,
+        // and an ephemeral configuration comes with a memory cache.
+        #expect(URLSessionConfiguration.ephemeral.urlCache != nil)
+        #expect(configuration.urlCache == nil)
         #expect(configuration.timeoutIntervalForRequest == 10)
         #expect(configuration.timeoutIntervalForResource == 30)
         // A new object each time: changing one changes no client.

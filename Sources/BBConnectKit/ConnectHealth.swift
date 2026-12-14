@@ -83,7 +83,7 @@ public enum ConnectHealth {
         do {
             (data, response) = try await http.send(request)
         } catch {
-            return .unreachable(scrubbing(pairing.credential, from: errorText(error)))
+            return .unreachable(transportFailureText(error))
         }
         switch response.statusCode {
         case 200..<300: break

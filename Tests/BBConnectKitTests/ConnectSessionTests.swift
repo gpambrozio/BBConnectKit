@@ -97,7 +97,7 @@ struct ConnectSessionTests {
             _ = try await ConnectSession.dialHeaders(pairing: pairing, http: http)
             Issue.record("expected a failure")
         } catch {
-            #expect(error == .failed("connection reset while sending \(Pairing.redacted)"))
+            #expect(error == .failed(credentialEchoingFailureText))
             #expect(!error.message.contains("cred-test"))
         }
     }
@@ -181,7 +181,7 @@ struct ConnectSessionTests {
         #expect(dialled == ["Cookie": header])
     }
 
-    @Test("the web view's cookie is the relay's: its name and domain, Secure, HttpOnly, expiring with the session")
+    @Test("the web view's cookie is the relay's: its name and domain, Secure, HttpOnly, SameSite=Lax, expiring with the session")
     func webViewCookie() throws {
         let mintedAt = Date(timeIntervalSince1970: 1_759_000_000)
         let named = Date(timeIntervalSince1970: 1_759_900_000)
@@ -193,6 +193,9 @@ struct ConnectSessionTests {
         #expect(cookie.path == "/")
         #expect(cookie.isSecure)
         #expect(cookie.isHTTPOnly)
+        // Said outright, as the relay's own Set-Cookie says it, so it does
+        // not rest on what a browser assumes for a cookie that says nothing.
+        #expect(cookie.sameSitePolicy == .sameSiteLax)
         #expect(cookie.expiresDate == named)
 
         let assumed = try #require(ConnectSession.Minted(value: "v1", expiresAt: nil).cookie(mintedAt: mintedAt))

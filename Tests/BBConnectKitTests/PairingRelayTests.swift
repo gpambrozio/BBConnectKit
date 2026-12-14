@@ -40,6 +40,17 @@ struct PairingRelayTests {
         #expect(request.url?.absoluteString == "https://mini.getbb.app/api/v1/threads/a%20b?q=x%26y%3Dz&limit=20")
     }
 
+    @Test("a query reads back as it was given, a plus included, by a server that reads it as form data")
+    func queryRoundTrips() throws {
+        let items = FormQuery.awkwardItems
+        let request = try #require(try Self.pairing().relayRequest(path: "/api/v1/search", queryItems: items))
+        let query = try #require(request.url?.query(percentEncoded: true))
+        #expect(!query.contains("+"))
+        #expect(FormQuery.parse(query) == items)
+        #expect(try #require(Self.pairing().relayRequest(path: "/x", queryItems: [URLQueryItem(name: "q", value: "C++")])).url?.absoluteString
+            == "https://mini.getbb.app/x?q=C%2B%2B")
+    }
+
     @Test(
         "whatever the path holds, the request stays on the paired server",
         arguments: ["//evil.example/steal", "/@evil.example", "/a?b=c#d", "/..//evil.example", "/\\evil.example"]

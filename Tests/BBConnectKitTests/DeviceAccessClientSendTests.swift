@@ -10,7 +10,8 @@ struct DeviceAccessClientSendTests {
     typealias F = DeviceFixtures
     typealias C = DeviceAccessClientTests
 
-    static let threads = #"{"threads":[]}"#
+    /// bb answers its thread list as a top-level array.
+    static let threads = "[]"
 
     @Test("a request carries the token and a proof bound to it, and returns bb's answer as it came")
     func sends() async throws {
@@ -184,7 +185,7 @@ struct DeviceAccessClientSendTests {
 
     @Test(
         "whatever the path holds, the token and proof go to the signed-in server only",
-        arguments: ["//evil.example/steal", "/@evil.example", "/a?b=c#d", "/..//evil.example", "/\\evil.example"]
+        arguments: ["//evil.example/steal", "/@evil.example", "/a?b=c#d", "/...//evil.example", "/\\evil.example"]
     )
     func staysOnTheServer(path: String) async throws {
         let http = ScriptedHTTPClient()
@@ -197,13 +198,160 @@ struct DeviceAccessClientSendTests {
         #expect(url.fragment() == nil)
     }
 
-    @Test("a transport failure is unreachable, scrubbed of the token")
-    func transportFailureIsScrubbed() async throws {
+    @Test("a transport failure is unreachable, named by its kind and not by its words")
+    func transportFailureIsNamedByKind() async throws {
         let http = ScriptedHTTPClient()
-        await http.script("/api/v1/threads", .failure(CredentialEchoingError(credential: F.token)))
+        await http.script(
+            "/api/v1/threads",
+            .failure(CredentialEchoingError(credential: F.token)), .failure(URLError(.timedOut)),
+            .failure(NSError(domain: NSPOSIXErrorDomain, code: Int(ECONNREFUSED)))
+        )
         let (client, _) = try C.client(http)
-        let result = await C.result { () throws(DeviceAccessError) in try await client.send(path: "/api/v1/threads").1.statusCode }
-        #expect(result == .failure(.unreachable("connection reset while sending <redacted>")))
+        var results: [Result<Int, DeviceAccessError>] = []
+        for _ in 0..<3 {
+            results.append(await C.result { () throws(DeviceAccessError) in try await client.send(path: "/api/v1/threads").1.statusCode })
+        }
+        #expect(results == [
+            .failure(.unreachable(credentialEchoingFailureText)),
+            .failure(.unreachable("The request timed out.")),
+            .failure(.unreachable("The connection failed: Connection refused.")),
+        ])
+    }
+
+    @Test(
+        "a transport that quotes the request it was sending leaves none of it in the error",
+        arguments: RequestEchoingHTTPClient.Shape.allCases
+    )
+    func echoedRequestStaysOutOfTheError(shape: RequestEchoingHTTPClient.Shape) async throws {
+        let http = RequestEchoingHTTPClient(shape)
+        let access = try F.access()
+        let client = try DeviceAccessClient(access: access, store: FakeDeviceAccessStore(), http: http, now: { F.now })
+
+        let result = await C.result { () throws(DeviceAccessError) in
+            try await client.send(
+                "POST", path: "/api/v1/private-path-value",
+                queryItems: [URLQueryItem(name: "private-query-name", value: "private-query-value")],
+                body: Data(#"{"note":"private-body-value"}"#.utf8)
+            ).1.statusCode
+        }
+
+        guard case .failure(let error) = result, case .unreachable = error else {
+            Issue.record("not unreachable")
+            return
+        }
+        // The request as the transport saw it: its proof is made per request,
+        // so it is read from there.
+        let request = try #require(await http.requests.first)
+        let proof = try #require(request.value(forHTTPHeaderField: "DPoP"))
+        let authorization = try #require(request.value(forHTTPHeaderField: "Authorization"))
+        let privateFields = [
+            proof, authorization, F.token, "private-path-value", "private-query-name", "private-query-value",
+            "private-body-value", "reset while sending", F.origin,
+        ] + proof.split(separator: ".").map(String.init)
+        // Booleans only: a failure here must not print what leaked.
+        let shown = everyRendering(of: error)
+        let leaked = privateFields.contains { shown.contains($0) }
+        #expect(!leaked)
+        #expect(error.isTransient)
+    }
+
+    @Test("a write waiting on a renewal is not sent once the client is forgotten, even after the renewal succeeded")
+    func forgottenBetweenRenewalAndWrite() async throws {
+        let http = ScriptedHTTPClient()
+        await http.answer("/api/v1/access/token", C.renewed)
+        await http.answer("/api/v1/threads", status: 201, "{}")
+        let store = FakeDeviceAccessStore()
+        let (client, _) = try C.client(http, store: store, tokenExpiresAt: F.now.addingTimeInterval(59))
+
+        // Something else forgets the client the moment the renewal is done:
+        // the renewal's last step, on the client's actor, is to store the
+        // new sign-in, and that opens the gate. The forgetting is then
+        // queued on the actor ahead of the write that waits for the renewal.
+        let gate = Gate()
+        let forgetting = Task { await client.forget(when: gate) }
+        await gate.armed()
+        store.onSave { gate.open() }
+
+        let result = await C.result { () throws(DeviceAccessError) in
+            try await client.send("POST", path: "/api/v1/threads", body: Data(#"{"title":"x"}"#.utf8)).1.statusCode
+        }
+        await forgetting.value
+
+        #expect(result == .failure(.signedOut))
+        // The renewal went out and was stored; the write never left.
+        #expect(await http.paths == ["/api/v1/access/token"])
+        #expect(store.saveCount == 1)
+        #expect(await client.isForgotten)
+    }
+
+    @Test("a client forgotten while a refused request renews sends no retry")
+    func forgottenBetweenRenewalAndRetry() async throws {
+        let http = ScriptedHTTPClient()
+        await http.script("/api/v1/threads", .json(401, bbError("access_token_expired")), .json(201, "{}"))
+        await http.answer("/api/v1/access/token", C.renewed)
+        let store = FakeDeviceAccessStore()
+        let (client, _) = try C.client(http, store: store)
+        let gate = Gate()
+        let forgetting = Task { await client.forget(when: gate) }
+        await gate.armed()
+        store.onSave { gate.open() }
+
+        let result = await C.result { () throws(DeviceAccessError) in
+            try await client.send("POST", path: "/api/v1/threads", body: Data("{}".utf8)).1.statusCode
+        }
+        await forgetting.value
+
+        #expect(result == .failure(.signedOut))
+        #expect(await http.paths == ["/api/v1/threads", "/api/v1/access/token"])
+    }
+
+    @Test(
+        "a path with a . or .. segment is refused before any request: bb would resolve it and refuse the proof",
+        arguments: ["/api/./v1/threads", "/api/../v1/threads", "/.", "/..", "/api/v1/..", "/./api", "/..//evil.example", "/a/b/../../c"]
+    )
+    func dotSegmentsAreRefused(path: String) async throws {
+        let http = ScriptedHTTPClient()
+        let (client, _) = try C.client(http)
+        let result = await C.result { () throws(DeviceAccessError) in try await client.send(path: path).1.statusCode }
+        #expect(result == .failure(.invalidInput("A request's path must not have . or .. segments.")))
+        #expect(await http.requests.isEmpty)
+    }
+
+    /// Each expected URL is written out, as `new URL(…).toString()` gives it
+    /// with the query and fragment dropped: that is what bb compares a
+    /// proof's `htu` with (`normalizeDpopHtu` in bb 0.52.0's
+    /// `apps/server/src/services/access/dpop.ts`). Not computed with the
+    /// kit's own `DPoP.htu`, which would only show the kit agrees with itself.
+    @Test("the URL sent is the URL the proof names, as bb will read it", arguments: [
+        ("/api/v1/threads", "http://127.0.0.1:48886/api/v1/threads"),
+        ("/api/v1/threads/a b", "http://127.0.0.1:48886/api/v1/threads/a%20b"),
+        ("/.well-known/x", "http://127.0.0.1:48886/.well-known/x"),
+        ("/a/...", "http://127.0.0.1:48886/a/..."),
+        ("/a/..b/.c/d.", "http://127.0.0.1:48886/a/..b/.c/d."),
+        ("/a//b/", "http://127.0.0.1:48886/a//b/"),
+        ("/caf\u{E9}", "http://127.0.0.1:48886/caf%C3%A9"),
+        ("/100%/%2e/x", "http://127.0.0.1:48886/100%25/%252e/x"),
+        ("/a?b#c", "http://127.0.0.1:48886/a%3Fb%23c"),
+    ] as [(String, String)])
+    func sentURLIsTheProofsURL(path: String, expected: String) async throws {
+        let http = ScriptedHTTPClient()
+        let (client, _) = try C.client(http)
+        _ = try await client.send(path: path, queryItems: [URLQueryItem(name: "q", value: "C++")])
+        let request = try #require(await http.requests.first)
+        #expect(request.url?.absoluteString == expected + "?q=C%2B%2B")
+        let payload = try #require(request.value(forHTTPHeaderField: "DPoP")?.split(separator: ".").dropFirst().first)
+        let claims = try #require(base64URLDecoded(String(payload)).flatMap { try JSONSerialization.jsonObject(with: $0) as? [String: Any] })
+        #expect(claims["htu"] as? String == expected)
+    }
+
+    @Test("a query reads back as it was given, a plus included, by a server that reads it as form data")
+    func queryRoundTrips() async throws {
+        let http = ScriptedHTTPClient()
+        let (client, _) = try C.client(http)
+        _ = try await client.send(path: "/api/v1/search", queryItems: FormQuery.awkwardItems)
+        let query = try #require(await http.requests.first?.url?.query(percentEncoded: true))
+        #expect(!query.contains("+"))
+        #expect(FormQuery.parse(query) == FormQuery.awkwardItems)
     }
 
     @Test("an IPv6 server's requests are signed for its address as bb reads it")
@@ -218,5 +366,47 @@ struct DeviceAccessClientSendTests {
         var verifier = BBProofVerifier()
         let jkt = DPoP.thumbprint(try DeviceKeys.restore(access.key).publicKey)
         #expect(throws: Never.self) { try verifier.verify(request, expectedJkt: jkt, accessToken: F.token, now: F.now).get() }
+    }
+}
+
+/// A gate a test opens from anywhere, synchronously.
+final class Gate: @unchecked Sendable {
+    private let lock = NSLock()
+    private var continuation: CheckedContinuation<Void, Never>?
+    private var isOpen = false
+
+    /// Called by whoever waits at the gate, with what resumes it.
+    func arm(_ continuation: CheckedContinuation<Void, Never>) {
+        let open = lock.withLock {
+            if !isOpen { self.continuation = continuation }
+            return isOpen
+        }
+        if open { continuation.resume() }
+    }
+
+    /// Returns once someone is waiting at the gate.
+    func armed() async {
+        while lock.withLock({ continuation == nil && !isOpen }) { await Task.yield() }
+    }
+
+    /// Lets the waiter through. Resuming it queues it on its own executor
+    /// before this returns.
+    func open() {
+        let waiting = lock.withLock {
+            isOpen = true
+            defer { continuation = nil }
+            return continuation
+        }
+        waiting?.resume()
+    }
+}
+
+extension DeviceAccessClient {
+    /// Forgets the client as soon as `gate` opens. It waits on the client's
+    /// own actor, so opening the gate queues the forgetting there at once,
+    /// ahead of anything queued on the actor afterwards.
+    func forget(when gate: Gate) async {
+        await withCheckedContinuation { gate.arm($0) }
+        forget()
     }
 }

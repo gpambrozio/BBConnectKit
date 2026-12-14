@@ -122,7 +122,7 @@ public actor DeviceAccessClient {
     ///   - http: The transport. Must not follow redirects (``HTTPClient``).
     public static func probe(origin: String, http: any HTTPClient = URLSessionHTTPClient.shared) async throws(DeviceAccessError) -> AccessProbe {
         let url = try url(origin: origin, path: sessionPath)
-        let (data, response) = try await send(request("GET", url), http: http, secrets: [])
+        let (data, response) = try await send(request("GET", url), http: http)
         if response.statusCode == 404 { return .noDeviceSignIn }
         try check(data, response, signedIn: false)
         return .session(try decodeSession(data))
@@ -188,7 +188,7 @@ public actor DeviceAccessClient {
         for _ in 0..<2 {
             var request = request("POST", url, body: body)
             request.setValue(try proof(key: key, method: "POST", url: url, accessToken: nil, now: now()), forHTTPHeaderField: "DPoP")
-            (data, response) = try await send(request, http: http, secrets: [code])
+            (data, response) = try await send(request, http: http)
             guard response?.statusCode == 401, errorCode(data) == "invalid_dpop_proof" else { break }
         }
         guard let response else { throw .unreachable("no answer") }
@@ -248,7 +248,7 @@ public actor DeviceAccessClient {
 
         var check = request("GET", try url(origin: origin, path: sessionPath))
         check.setValue(cookie, forHTTPHeaderField: "Cookie")
-        let (checkData, checkResponse) = try await send(check, http: http, secrets: [value])
+        let (checkData, checkResponse) = try await send(check, http: http)
         try Self.check(checkData, checkResponse, signedIn: false)
         let session = try decodeSession(checkData)
         guard session.authenticated, session.via == "credential", let credentialId = session.credentialId else {
@@ -258,7 +258,7 @@ public actor DeviceAccessClient {
 
         var signOut = request("POST", try url(origin: origin, path: signOutPath))
         signOut.setValue(cookie, forHTTPHeaderField: "Cookie")
-        let (data, response) = try await send(signOut, http: http, secrets: [value])
+        let (data, response) = try await send(signOut, http: http)
         // Gone between the check and the sign-out: nothing left to sign out.
         if response.statusCode == 401, errorCode(data) == "unauthenticated" { return .notSignedIn }
         try Self.check(data, response, signedIn: false)
@@ -387,17 +387,20 @@ public actor DeviceAccessClient {
     /// - Parameters:
     ///   - method: The HTTP method. `GET` by default.
     ///   - path: The absolute path on the server, starting with `/`, not
-    ///     percent-encoded. The request always goes to the sign-in's own
-    ///     ``DeviceAccess/origin``.
-    ///   - queryItems: The query, if any. A proof does not cover it.
+    ///     percent-encoded, and with no `.` or `..` segment. The request
+    ///     always goes to the sign-in's own ``DeviceAccess/origin``.
+    ///   - queryItems: The query, if any, not percent-encoded. A literal `+`
+    ///     is sent as `%2B`, so bb reads it as a plus and not as a space. A
+    ///     proof does not cover the query.
     ///   - body: The request's body, if any.
     ///   - contentType: The body's `Content-Type`; JSON by default.
     /// - Returns: The answer's body and head.
     /// - Throws: ``DeviceAccessError``: ``DeviceAccessError/signedOut`` when
     ///   bb no longer accepts the sign-in or the client was ended,
-    ///   ``DeviceAccessError/unreachable(_:)`` when no answer arrived,
+    ///   ``DeviceAccessError/unreachable(_:)`` when no answer arrived (bb
+    ///   may still have acted on a request that was sent),
     ///   ``DeviceAccessError/invalidInput(_:)`` for a path that does not
-    ///   start with `/`.
+    ///   start with `/` or has a `.` or `..` segment.
     public func send(
         _ method: String = "GET",
         path: String,
@@ -438,6 +441,12 @@ public actor DeviceAccessClient {
         var renewed = false
         var freshProof = false
         while true {
+            // Checked before every attempt, not only the first: a renewal
+            // suspends, and the client can be forgotten or signed out before
+            // this request resumes. Nothing below suspends until the request
+            // is handed to the transport, so a client that is no longer
+            // active signs and sends nothing.
+            guard isActive else { throw .signedOut }
             let token = access.accessToken
             var request = Self.request(method, url, body: body, contentType: contentType)
             request.setValue("DPoP \(token)", forHTTPHeaderField: "Authorization")
@@ -445,7 +454,7 @@ public actor DeviceAccessClient {
                 try Self.proof(key: key, method: method, url: url, accessToken: token, now: now()),
                 forHTTPHeaderField: "DPoP"
             )
-            let (data, response) = try await Self.send(request, http: http, secrets: [token])
+            let (data, response) = try await Self.send(request, http: http)
             // Forgotten or signed out while the request was out: its answer
             // is no one's any more.
             guard isActive else { throw .signedOut }
@@ -489,7 +498,7 @@ public actor DeviceAccessClient {
                 request.setValue("DPoP \(access.accessToken)", forHTTPHeaderField: "Authorization")
                 // A renewal's proof has no `ath` (bb checks it against no token).
                 request.setValue(try Self.proof(key: key, method: "POST", url: url, accessToken: nil, now: now()), forHTTPHeaderField: "DPoP")
-                (data, response) = try await Self.send(request, http: http, secrets: [access.accessToken])
+                (data, response) = try await Self.send(request, http: http)
                 // Signed out or forgotten while the renewal was out (`signOut`,
                 // `forget`, or another call told so): never bring the sign-in
                 // back, nor store it, nor try again. Nothing below suspends, so
@@ -552,13 +561,21 @@ public actor DeviceAccessClient {
     /// `path`, with `queryItems`, on `origin`, for a caller's own request.
     /// Built from parts, so nothing in the path can move the request off the
     /// origin or start a query of its own.
+    ///
+    /// A `.` or `..` segment is refused. bb resolves them before it compares
+    /// the request's URL with the proof's `htu` (`new URL(…)` in
+    /// `verifyDpopProof`), and the proof names the path as it was sent, so
+    /// bb would refuse every such request as `invalid_dpop_proof`.
     static func url(origin: String, path: String, queryItems: [URLQueryItem]) throws(DeviceAccessError) -> URL {
         guard DeviceAccess.origin(of: origin) == origin, var components = URLComponents(string: origin) else {
             throw .invalidInput("The server's address must be an http or https origin.")
         }
         guard path.hasPrefix("/") else { throw .invalidInput("A request's path must start with /.") }
+        guard !path.split(separator: "/", omittingEmptySubsequences: false).contains(where: { $0 == "." || $0 == ".." }) else {
+            throw .invalidInput("A request's path must not have . or .. segments.")
+        }
         components.path = path
-        components.queryItems = queryItems.isEmpty ? nil : queryItems
+        components.setQuery(queryItems)
         guard let url = components.url, DeviceAccess.origin(of: url) == origin else {
             throw .invalidInput("A request's path must stay on the signed-in server.")
         }
@@ -587,13 +604,14 @@ public actor DeviceAccessClient {
         }
     }
 
-    /// One round trip. A transport failure's text is scrubbed of every
-    /// secret the request carried before it reaches a message.
-    static func send(_ request: URLRequest, http: any HTTPClient, secrets: [String]) async throws(DeviceAccessError) -> (Data, HTTPURLResponse) {
+    /// One round trip. A transport failure is named by its kind alone
+    /// (`transportFailureText`), never by its own text, which may quote the
+    /// request: the token, the proof, a query or a body.
+    static func send(_ request: URLRequest, http: any HTTPClient) async throws(DeviceAccessError) -> (Data, HTTPURLResponse) {
         do {
             return try await http.send(request)
         } catch {
-            throw .unreachable(Redaction.scrub(secrets, from: errorText(error)))
+            throw .unreachable(transportFailureText(error))
         }
     }
 
@@ -640,7 +658,7 @@ public actor DeviceAccessClient {
 
     /// `/health` must answer `{ok: true, serverId}`; returns the id.
     static func health(origin: String, http: any HTTPClient) async throws(DeviceAccessError) -> String {
-        let (data, response) = try await send(request("GET", try url(origin: origin, path: healthPath)), http: http, secrets: [])
+        let (data, response) = try await send(request("GET", try url(origin: origin, path: healthPath)), http: http)
         try check(data, response)
         guard let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any], object["ok"] as? Bool == true else {
             throw .unreadableAnswer("/health is not {ok: true}")

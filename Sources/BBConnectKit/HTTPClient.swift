@@ -20,8 +20,8 @@ public protocol HTTPClient: Sendable {
 
 /// The `URLSession` client BBConnectKit uses by default.
 ///
-/// - **Ephemeral**: nothing is written to disk, and no answer comes from a
-///   cache.
+/// - **Ephemeral, and no cache**: nothing is written to disk, and no answer
+///   is kept in a cache or read from one.
 /// - **No cookies**: none are stored and none are sent, so every request
 ///   carries exactly the headers its caller set.
 /// - **No redirects**: a 3xx is handed back as the answer, never followed
@@ -59,6 +59,10 @@ public struct URLSessionHTTPClient: HTTPClient {
         configuration.timeoutIntervalForRequest = 10
         configuration.timeoutIntervalForResource = 30
         configuration.requestCachePolicy = .reloadIgnoringLocalCacheData
+        // No cache at all. The policy above only stops reads: an ephemeral
+        // configuration still has a memory cache, and `shared` lives as long
+        // as the process, so an answer could outlive the sign-in it was for.
+        configuration.urlCache = nil
         // No cookie store. The relay's desktop session is minted over this
         // client and belongs on one `/ws` upgrade only; a `Set-Cookie` that
         // came with it must not be kept and replayed on every later request.

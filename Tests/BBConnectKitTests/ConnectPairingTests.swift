@@ -238,23 +238,60 @@ struct ConnectPairingTests {
             _ = try await ConnectPairing.redeem(code: "ABCD-1234", http: FailingHTTPClient(error: failure))
             Issue.record("redeem succeeded without an answer")
         } catch {
-            #expect(error == .unreachable(errorText(failure)))
+            #expect(error == .unreachable("This device is not connected to the internet."))
         }
     }
 
-    @Test("a transport error that quotes the request does not carry the unspent code")
-    func redeemTransportFailureScrubsCode() async throws {
-        let code = "code-test-unspent"
-        let http = TransportFailureHTTPClient(CodeEchoingError(code: code))
-        let error = await #expect(throws: ConnectPairingError.self) {
-            _ = try await ConnectPairing.redeem(code: code, http: http)
+    @Test("a transport error that quotes the request does not carry the code", arguments: RequestEchoingHTTPClient.Shape.allCases)
+    func redeemTransportFailureNamesNoCode(shape: RequestEchoingHTTPClient.Shape) async throws {
+        // A code JSON has to escape, so the body's copy differs from the code.
+        let code = "code/test-unspent"
+        let http = RequestEchoingHTTPClient(shape)
+        let error = try #require(await #expect(throws: ConnectPairingError.self) {
+            _ = try await ConnectPairing.redeem(code: code, deviceName: "private-device-name", http: http)
+        })
+        guard case .unreachable = error else {
+            Issue.record("not unreachable")
+            return
         }
-        let message = try #require(error).message
         // Booleans only, so a failure cannot print the code either.
-        let leaked = message.contains(code)
-        let redacted = message.contains(Pairing.redacted)
+        let shown = everyRendering(of: error)
+        let leaked = ["code/test-unspent", #"code\/test-unspent"#, "test-unspent", "private-device-name", "reset while sending"]
+            .contains { shown.contains($0) }
         #expect(!leaked)
-        #expect(redacted)
+    }
+
+    @Test("a payload's apex is named by its scheme, host and port alone, or not at all", arguments: [
+        ("https://evil.example", "https://evil.example"),
+        ("HTTPS://Evil.Example:8443/", "https://evil.example:8443"),
+        ("https://user:pass-SECRET@evil.example/redeem?code=CODE-SECRET#SECRET", "https://evil.example"),
+        ("https://evil.example/CODE-SECRET", "https://evil.example"),
+        ("  http://getbb.app  ", "http://getbb.app"),
+        ("CODE-SECRET", "another service"),
+        ("javascript:alert('SECRET')", "another service"),
+        ("ftp://SECRET.example", "another service"),
+        ("https://", "another service"),
+        ("https://evil.example SECRET", "another service"),
+        ("https://[::1]:8443/SECRET", "another service"),
+        ("https://" + String(repeating: "a", count: 254), "another service"),
+    ] as [(String, String)])
+    func foreignApexIsSanitized(apex: String, named: String) throws {
+        #expect(ConnectPairing.apexName(apex) == named)
+        let payload = String(decoding: try JSONSerialization.data(withJSONObject: ["code": "ABCD-1234", "apex": apex]), as: UTF8.self)
+        var link = URLComponents()
+        link.scheme = "bbshell"
+        link.host = "pair"
+        link.queryItems = [URLQueryItem(name: "code", value: "ABCD-1234"), URLQueryItem(name: "apex", value: apex)]
+        for input in [payload, try #require(link.string)] {
+            let error = try #require(#expect(throws: ConnectPairingError.self) { try ConnectPairing.parseInput(input) })
+            #expect(error == .foreignApex(named))
+            // What an alert or a log would show, and what a debugger or a
+            // failed expectation would: none of it is the payload's text.
+            let shown = everyRendering(of: error)
+            let leaked = shown.contains("SECRET") || shown.contains("ABCD-1234")
+            #expect(!leaked)
+            #expect(error.localizedDescription == "That code is for \(named); only pairings through https://getbb.app are accepted.")
+        }
     }
 
     @Test("0.1.0's two-argument redeem is still there to pass as a function, and names no device")
@@ -365,13 +402,6 @@ struct ConnectPairingTests {
             #expect(throws: DecodingError.self) { try JSONDecoder().decode(Pairing.self, from: Data(planted.utf8)) }
         }
     }
-}
-
-/// A transport failure that quotes the body it was sending, as a diagnostic
-/// client might, so a test can show the code is scrubbed from it.
-private struct CodeEchoingError: MessageError {
-    let code: String
-    var message: String { #"connection reset while sending {"code":"\#(code)"}"# }
 }
 
 /// An HTTP client whose every request fails before an answer, as a request

@@ -16,6 +16,12 @@ public enum ConnectPairingError: MessageError, Equatable, Sendable {
     case unreadableInput
     /// A pasted payload whose `apex` is not getbb.app. The code is never sent
     /// anywhere else, so it is refused rather than redeemed at getbb.app.
+    ///
+    /// The value names the other apex by its scheme, host and port alone,
+    /// as `https://example.com`, or is `another service` when the payload's
+    /// `apex` is not an http or https URL with a plain host name. It is
+    /// never the payload's own text: that is not trusted, and a malformed
+    /// one can hold a code or a password.
     case foreignApex(String)
     /// The bb Connect account has no free machine slots (`machine-limit`).
     case machineLimit
@@ -23,8 +29,12 @@ public enum ConnectPairingError: MessageError, Equatable, Sendable {
     case alreadyUsed
     /// The code is older than its 10 minutes (`expired`, or HTTP 410).
     case expired
-    /// getbb.app failed (HTTP ≥ 500) or never answered; the detail says
-    /// which. The code is unspent when no answer arrived.
+    /// getbb.app failed (HTTP ≥ 500) or no answer arrived; the detail says
+    /// which, by the kind of failure. When no answer arrived the outcome is
+    /// not known: the request may never have left, or getbb.app may have
+    /// spent the code and paired a device whose credential was lost with the
+    /// answer. A retry that then gets ``alreadyUsed`` means the latter, and
+    /// the stray device is removed at getbb.app/dashboard.
     case unreachable(String)
     /// getbb.app refused the code for another reason.
     case refused
@@ -99,7 +109,7 @@ public enum ConnectPairing {
             throw .unreadableInput
         }
         if let apex = payload.apex, apex != Self.apex, apex != Self.apex + "/" {
-            throw .foreignApex(apex)
+            throw .foreignApex(apexName(apex))
         }
         let code = payload.code?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         guard !code.isEmpty else { throw .missingCode }
@@ -112,11 +122,24 @@ public enum ConnectPairing {
             names.lazy.compactMap { name in items.first { $0.name == name }?.value }.first
         }
         if let apex = value("apex", "apexUrl"), apex != Self.apex, apex != Self.apex + "/" {
-            throw .foreignApex(apex)
+            throw .foreignApex(apexName(apex))
         }
         let code = value("code")?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         guard !code.isEmpty else { throw .missingCode }
         return code
+    }
+
+    /// What a refused apex is called in ``ConnectPairingError/foreignApex(_:)``:
+    /// its scheme, host and port, or `another service`. Never the text as it
+    /// was scanned, which can hold anything: user information, a path, a
+    /// query with a code in it.
+    static func apexName(_ apex: String) -> String {
+        guard let components = URLComponents(string: apex.trimmingCharacters(in: .whitespacesAndNewlines)),
+              let scheme = components.scheme?.lowercased(), scheme == "https" || scheme == "http",
+              let host = components.host?.lowercased(), (1...253).contains(host.utf8.count),
+              host.allSatisfy({ $0.isASCII && ($0.isLetter || $0.isNumber || $0 == "." || $0 == "-") })
+        else { return "another service" }
+        return "\(scheme)://\(host)" + (components.port.map { ":\($0)" } ?? "")
     }
 
     /// The longest `deviceName` getbb.app accepts. Its redeem route
@@ -182,8 +205,10 @@ public enum ConnectPairing {
     ///     nil to send no name.
     ///   - http: The transport. Must not follow redirects (``HTTPClient``).
     /// - Throws: ``ConnectPairingError``. After
-    ///   ``ConnectPairingError/unreadableAnswer`` the code may have been
-    ///   spent: the message says where to remove the device.
+    ///   ``ConnectPairingError/unreadableAnswer``, and after
+    ///   ``ConnectPairingError/unreachable(_:)`` when no answer arrived, the
+    ///   code may have been spent and a device paired whose credential this
+    ///   app never got: it is removed at getbb.app/dashboard.
     public static func redeem(
         code: String,
         deviceName name: String? = nil,
@@ -210,9 +235,9 @@ public enum ConnectPairing {
         do {
             (data, response) = try await http.send(request)
         } catch {
-            // The code is unspent when the request fails, and a transport
-            // error may quote the body it was sending.
-            throw .unreachable(scrubbing(code, from: errorText(error)))
+            // Named by its kind alone: a transport error may quote the body
+            // it was sending, and the body holds the code.
+            throw .unreachable(transportFailureText(error))
         }
         guard (200..<300).contains(response.statusCode) else {
             let wireError = (try? JSONDecoder().decode(WireError.self, from: data))?.error ?? ""
